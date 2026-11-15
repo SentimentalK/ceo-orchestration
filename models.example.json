@@ -76,6 +76,10 @@
     "困难实现、高风险 Review": [
       "Claude / claude-opus-5-5"
     ],
+    "独立 Review": [
+      "<与 Master 不同的模型>",
+      "Claude / claude-sonnet-5-5"
+    ],
     "自主 Worker": [
       "Claude / claude-sonnet-5-5"
     ]

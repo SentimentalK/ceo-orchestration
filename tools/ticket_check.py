@@ -3,7 +3,7 @@
 
 Usage: ticket_check.py <ticket.md> [--repo <target repo> --branch <target branch>]
 
-Checks what roles/conductor.md C2.2, C5.5 and C6 ask for. With --repo and --branch,
+Checks what roles/conductor.md C2.2, C2.8, C5.5 and C6 ask for. With --repo and --branch,
 every commit SHA cited in the ticket that exists in the repo must be on the branch.
 The ticket format itself belongs to the memory repo's rules/tasks.md.
 """
@@ -13,6 +13,30 @@ import sys
 from pathlib import Path
 
 PENDING = re.compile(r"待用户审核|待审核|待审|待用户决定|待用户确认")
+
+
+def requirements(lines):
+    start = next((i for i, l in enumerate(lines) if re.match(r"#+ 需求", l)), None)
+    if start is None:
+        return ["没有需求段"]
+    body = []
+    for line in lines[start + 1:]:
+        if line.startswith("#"):
+            break
+        body.append(line)
+    filled = [l for l in body if l.strip()]
+    if filled and re.match(r"(- )?无", filled[0].strip()):
+        return []
+    items = []
+    for line in filled:
+        if line.startswith("- "):
+            items.append(line)
+        elif items:
+            items[-1] += "\n" + line
+    if not items:
+        return ["需求段是空的"]
+    return [f"需求没有对应的用例：{i.splitlines()[0][:80]}" for i in items
+            if not re.search(r"`[^`]+`", i)]
 
 
 def main():
@@ -25,6 +49,7 @@ def main():
 
     if not any(re.match(r"#+ .*(验收|完成定义)", l) for l in lines):
         out.append("没有验收或完成定义段")
+    out += requirements(lines)
     open_boxes = [l.strip() for l in lines if re.match(r"\s*- \[ \]", l)]
     out += [f"未勾选：{l[:80]}" for l in open_boxes]
     out += [f"待用户处理的项不是清单（第 {n} 行）：{l.strip()[:60]}"

@@ -38,6 +38,9 @@ python3 audit/audit.py --since <commit|ISO 时间> [--until <commit|ISO 时间>]
 | --- | --- | --- |
 | Conductor 自己干活（写代码、跑实验、逐行读 diff） | conductor C1.4 | Conductor transcript 里 `Edit` / `Write` 工具调用（Ticket / 记忆仓库以外）、跑训练或采集的 `Bash` |
 | Master 自己实现却没有声明，或 Conductor 没按自实现核验 | master R4.10，conductor C5.8 | Master transcript 里对目标仓库的写入；对照它派的 Worker 数、`worker_done` 正文有没有"自实现"、Conductor 有没有看 diff 范围并跑验收 |
+| 自实现的改动没有独立 Review，或意见没有处置 | master R4.10、R7.4，review.md 规则 5 | 自实现的 Master 有没有派只读 Review Worker、用的是不是别的模型；写回里每条意见有没有处置 |
+| 注释和绕法进了目标分支 | review.md 检查项 5，master R3.9 | 票的 diff 里新增的注释行，逐行归类（外部约束 / 复述 / 经过 / 解释绕法）；新增的延时、重试、特判有没有列为已知问题 |
+| 需求没有用例，或用例迁就实现 | conductor C2.8、C5.9 | `tools/ticket_check.py` 重放；抽几条用例在基线 SHA 上跑，看是否失败 |
 | Master 用宿主 subagent | master R1.3 | Master transcript 里宿主的 subagent 工具调用（Claude 是 `Agent` / `Task`） |
 | Spec 缺段或与规则相反 | conductor C3.2、C3.3 | Master 的首条 user 消息（Spec）：第一句是否指向 `roles/master.md`，七段是否齐，有没有与 master.md 相反的要求 |
 | Conductor 合并分支、解冲突 | conductor C1.4、C4.11 | Conductor transcript 里的 `git merge`、`git commit` 和对目标仓库的写入 |

@@ -23,7 +23,7 @@ Orca 在 Spec 前注入的 preamble 把所有被派发的 session 都称作 work
 | [`references/spec.md`](../references/spec.md) | 写 Spec 前 |
 | [`models.json`](../models.json) | 选择 Worker 模型前 |
 | [`references/orca.md`](../references/orca.md) | 第一次执行 Orca 命令前 |
-| [`references/review.md`](../references/review.md) | Review Worker 交付前 |
+| [`references/review.md`](../references/review.md) | Review Worker 交付前，或自实现的改动合并前 |
 | [`references/handoff.md`](../references/handoff.md) | 上下文被自动压缩过，或估计已过上限的一半时 |
 | [`references/night.md`](../references/night.md) | Spec 说机器夜里会挂起时 |
 | [`references/experiments.md`](../references/experiments.md) | 票涉及实验、训练、数据采集时 |
@@ -82,8 +82,9 @@ Orca 在 Spec 前注入的 preamble 把所有被派发的 session 都称作 work
 4. 不改变 Ticket 的目标、范围或验收标准。
 5. Ticket 有未知点时，派发只读 Research Worker 收集证据。证据由你判断。
 6. Ticket 本身不可行时，把证据写回 Ticket，然后执行 R8。
-7. 目标 Ticket 必须是可交付单元：有范围、可写文件、验收命令。目标是 EPIC 或只有“下一动作”时，先按记忆仓库 `rules/tasks.md` 开一张子 Ticket 作为目标，再开工。
+7. 目标 Ticket 必须是可交付单元：有范围、可写文件、验收命令。目标是 EPIC 或只有“下一动作”时，先按记忆仓库 `rules/tasks.md` 开一张子 Ticket 作为目标，再开工。子 Ticket 的"需求"段抄它承担的那几条。
 8. 需要用户判断的环节（看叠加图、验收 Golden、选方案）不进 Ticket 的验收。产物标“待用户审核”，审核在 session 之外发生。
+9. 问题在原因处解决。要靠绕法（延时、重试、特判、吞掉错误）才能过验收时，先改设计。根治超出 Ticket 范围时，把绕法收进一个以原因命名的函数，配一条删掉绕法就失败的测试，并在 `worker_done` 正文里列为已知问题（R5.9）。Worker 为此提问时同样处理。
 
 ## R4 派发
 
@@ -96,7 +97,7 @@ Orca 在 Spec 前注入的 preamble 把所有被派发的 session 都称作 work
 7. 执行 Orca 命令时，遵守 `references/orca.md`。
 8. Worker 的自主度跟模型走。低成本 Worker 只执行 Spec，不做设计。一个任务能被更强模型独立完成、并且这样能减少 Master 的注意力和 token 时，可以派自主 Worker：Spec 写目标、边界和验收，不写步骤；模型按 `models.json` `routing` 的“自主 Worker”选。自主 Worker 在 `worker_done` 正文里列出它做过的设计决定，由 Master Review。
 9. 共享数据（语料图、模型权重、中间输出）通常不在 git 里。隔离 Worktree 看不到它们。依赖这类数据的任务，Spec 写绝对路径；写入这类目录的任务串行跑在主工作区。
-10. Spec 写"直接实现"时，你自己实现。Spec 写"设计加派发"时，实现默认派 Worker；改动小到写 Spec 不比自己做省事时，也可以自己实现。自己实现时没有人 Review 过你的改动：在 `worker_done` 正文里写"自实现"和改动的文件，由 Conductor 核验。
+10. Spec 写"直接实现"时，你自己实现。Spec 写"设计加派发"时，实现默认派 Worker；改动小到写 Spec 不比自己做省事时，也可以自己实现。自己实现的改动，合并前按 `references/review.md` 规则 5 做独立 Review，意见和处置按 R7.4 写回；在 `worker_done` 正文里写"自实现"和改动的文件，由 Conductor 核验。
 11. 用户或 Conductor 追加的返工按同样的标准：小的自己改，其余派回原 Worker session（R4.5）。
 
 ## R5 Review
@@ -107,7 +108,7 @@ Orca 在 Spec 前注入的 preamble 把所有被派发的 session 都称作 work
 4. 缺陷要写成 Bounded Repair Spec，交给原 Worker session 修复。
 5. 同一个 Task 返工 3 次后仍然失败时，执行 R8。
 6. 检查细则见 `references/review.md`。
-7. 测试少而精。只给核心逻辑和公开接口写测试；不写“某字符串出现在源码里”、“函数存在”这类断言。实验脚本和一次性工具的验收是运行命令的输出，不是单元测试。Review 时无意义的测试算缺陷，要求删除。
+7. 测试少而精。票的每条需求一个端到端用例，此外只给核心逻辑和公开接口写测试；不写“某字符串出现在源码里”、“函数存在”这类断言。实验脚本和一次性工具的验收是运行命令的输出，不是单元测试。Review 时无意义的测试算缺陷，要求删除。
 8. Worker 报了"坑："，或你自己发现工具问题，且换一个项目还会遇到时，在 `models.json` 加一行"现象 → 绕法"：某个 agent 或模型的问题写进对应 plan 的 `notes`，Orca 命令的问题写进 `orca_notes`。同类已有就地改，过时就删。目标仓库自己的坑（它的测试、构建、框架）写进目标 Ticket，不写这里。只有 Master 写这两处；Worker 不碰本仓库。
 9. 你自己的报告里有未完成项或已知问题时，不把它算作完成：补上，或在 `worker_done` 正文第一句写明。
 
@@ -124,7 +125,7 @@ Orca 在 Spec 前注入的 preamble 把所有被派发的 session 都称作 work
 1. 只有你写记忆仓库。只写目标 Ticket 和它的子 Ticket。
 2. 写入格式按记忆仓库的 `rules/tasks.md`。
 3. 每完成一个子 Ticket，写回一次进度和证据。
-4. 证据包括：commit SHA、测试命令及结果、CI 结果。没有某项证据时，写“没有”。
+4. 证据包括：commit SHA、测试命令及结果、CI 结果；票有需求时，每条需求的用例和它在基线上失败、在交付 SHA 上通过的输出；做了独立 Review 时，它的意见和你的逐条处置。没有某项证据时，写“没有”。
 5. 只 commit 你写的 Ticket 文件，然后 push。不改动别人未提交的修改。
 
 ## R8 结束
