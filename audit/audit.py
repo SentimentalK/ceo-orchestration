@@ -24,8 +24,19 @@ CLAUDE_DIR = HOME / ".claude/projects"
 OMP_DIR = HOME / ".omp/agent/sessions"
 CURSOR_DIR = HOME / ".cursor/chats"
 ID_RE = re.compile(rb"ctx_[0-9a-f]{12}")
+RULES_VER_RE = re.compile(r"\brules=(v\d+\.\d+(?:\.\d+)?)\b")
 HEARTBEAT_MIN_GAP = 30  # roles/master.md R12.1
 LAUNCH_SLACK_S = 600
+
+
+def is_worker_reported_failure(last_failure):
+    if not last_failure:
+        return False
+    try:
+        obj = json.loads(last_failure)
+        return obj.get("provenance") == "worker_report" and obj.get("outcome") == "failed"
+    except (ValueError, AttributeError):
+        return '"provenance":"worker_report"' in last_failure and '"outcome":"failed"' in last_failure
 
 
 def to_epoch(ref):
@@ -94,15 +105,29 @@ def load_orca(db_path, since, until):
     by_id = {d["dispatch_id"]: d for d in dispatches}
     run_ids = {d["run_id"] for d in dispatches}
 
+    runs = [dict(r) for r in db.execute(
+        "select id, objective, coordinator_handle, created_at from runs") if r["id"] in run_ids]
+    run_ver = {}
+    for r in runs:
+        m = RULES_VER_RE.search(r.get("objective") or "")
+        r["rules_version"] = m.group(1) if m else None
+        run_ver[r["id"]] = r["rules_version"]
+    for d in dispatches:
+        d["rules_version"] = run_ver.get(d["run_id"])
+        d["worker_reported_failure"] = (
+            d["status"] == "failed" and is_worker_reported_failure(d["last_failure"])
+        )
+
     beats, questions = defaultdict(list), Counter()
     msg_types = Counter()
-    by_handle = {(d["run_id"], d["assignee_handle"]): d for d in dispatches}
+    by_handle = {(d["run_id"], d["assignee_handle"]): d for d in dispatches if d["assignee_handle"]}
+    by_handle_any = {d["assignee_handle"]: d for d in dispatches if d["assignee_handle"]}
     for m in db.execute("select run_id, from_handle, to_handle, type, created_at from messages"):
         t = db_epoch(m["created_at"])
         if m["run_id"] not in run_ids or t is None or t < since or t >= until:
             continue
         msg_types[m["type"]] += 1
-        sender = by_handle.get((m["run_id"], m["from_handle"]))
+        sender = by_handle.get((m["run_id"], m["from_handle"])) or by_handle_any.get(m["from_handle"])
         if sender and m["type"] == "heartbeat":
             beats[sender["dispatch_id"]].append(t)
         if sender and m["type"] == "question":
@@ -124,14 +149,13 @@ def load_orca(db_path, since, until):
             d["depth"] = parent["depth"] + 1
             d["creator_dispatch_id"] = d["creator_dispatch_id"] or parent["dispatch_id"]
             d["parent_run_id"] = parent["run_id"]
+            d["rules_version"] = d["rules_version"] or parent["rules_version"]
             d["role"] = {1: "master", 2: "worker"}.get(d["depth"], "violation")
 
     unreleased = [dict(r) for r in db.execute(
         "select owner_dispatch_id, terminal_handle, release_state, ownership_state, retained_reason "
         "from worker_terminal_resources where release_state != 'released'")
         if r["owner_dispatch_id"] in by_id]
-    runs = [dict(r) for r in db.execute(
-        "select id, objective, coordinator_handle, created_at from runs") if r["id"] in run_ids]
     return dispatches, runs, msg_types, unreleased
 
 
@@ -235,6 +259,7 @@ def attach_transcripts(dispatches, since):
         elif key in k_hits and len(k_hits[key]) == 1:
             path = k_hits[key][0]
         d["transcript"] = str(path) if path else None
+        d["is_followup"] = (d["agent"] is None and not path)
         d["tokens"], d["model_seen"] = (reader(path) if reader else (None, []))
         if path:
             owned.add(path)
@@ -267,16 +292,34 @@ def summarize(dispatches, conductors, msg_types, unreleased):
                 acc[k] = round(acc.get(k, 0) + v, 4)
 
     by_role, by_model = defaultdict(dict), defaultdict(dict)
+    by_version = defaultdict(lambda: Counter())
     for d in dispatches:
         add(by_role[d["role"]], d["tokens"])
         model = (d["model_seen"] or [d["model_effective"] or d["model_requested"]])[0]
         add(by_model[f'{d["agent"]} / {model}'], d["tokens"])
+        ver = d.get("rules_version") or "untagged"
+        by_version[ver]["dispatches"] += 1
+        by_version[ver][d["role"]] += 1
+        if d["status"] == "completed":
+            by_version[ver]["completed"] += 1
+        elif d["worker_reported_failure"]:
+            by_version[ver]["worker_reported_failed"] += 1
+        elif d["status"] == "failed":
+            by_version[ver]["infra_failed"] += 1
     for c in conductors:
         add(by_role["conductor"], c["tokens"])
+    worker_rep_fail = sum(1 for d in dispatches if d["worker_reported_failure"])
+    infra_fail = sum(1 for d in dispatches if d["status"] == "failed" and not d["worker_reported_failure"])
+    unrel_user = sum(1 for u in unreleased if u.get("retained_reason") == "user_requested")
     return {
         "dispatches": len(dispatches),
         "by_role": Counter(d["role"] for d in dispatches),
         "by_status": Counter(d["status"] for d in dispatches),
+        "failed_breakdown": {
+            "worker_reported_failed": worker_rep_fail,
+            "infra_or_stopped_failed": infra_fail,
+        },
+        "by_rules_version": {k: dict(v) for k, v in by_version.items()},
         "by_agent_model": Counter(
             f'{d["agent"]} / {(d["model_seen"] or [d["model_effective"] or d["model_requested"]])[0]}'
             for d in dispatches),
@@ -285,7 +328,15 @@ def summarize(dispatches, conductors, msg_types, unreleased):
         "tokens_by_role": by_role,
         "tokens_by_agent_model": by_model,
         "no_transcript": sum(1 for d in dispatches if not d["transcript"]),
+        "no_transcript_breakdown": {
+            "primary": sum(1 for d in dispatches if not d["transcript"] and not d.get("is_followup")),
+            "followup": sum(1 for d in dispatches if not d["transcript"] and d.get("is_followup")),
+        },
         "unreleased_terminals": len(unreleased),
+        "unreleased_breakdown": {
+            "user_requested": unrel_user,
+            "other": len(unreleased) - unrel_user,
+        },
     }
 
 
@@ -300,10 +351,12 @@ def flags(dispatches, unreleased):
             out.append({"kind": "heartbeat_too_frequent", "dispatch_id": d["dispatch_id"],
                         "detail": f'{d["heartbeats"]} heartbeats, median gap {gap} min'})
         if d["status"] == "failed":
-            out.append({"kind": "failed", "dispatch_id": d["dispatch_id"],
+            kind = "worker_reported_failed" if d["worker_reported_failure"] else "failed"
+            out.append({"kind": kind, "dispatch_id": d["dispatch_id"],
                         "detail": d["termination_reason"] or d["last_failure"]})
     for u in unreleased:
-        out.append({"kind": "terminal_not_released", "dispatch_id": u["owner_dispatch_id"],
+        kind = "terminal_retained_user" if u.get("retained_reason") == "user_requested" else "terminal_not_released"
+        out.append({"kind": kind, "dispatch_id": u["owner_dispatch_id"],
                     "detail": f'{u["release_state"]}/{u["ownership_state"]} {u["retained_reason"] or ""}'.strip()})
     return out
 

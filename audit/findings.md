@@ -23,18 +23,21 @@
 - 预期：票越小，Master 越倾向自己实现。
 - 观察：自己实现的票中位 274 行，派 Worker 的中位 491 行，范围几乎重叠。派了 Worker 的 Master 按天是 13/13、10/13、14/14、14/22、0/10；转折点是 Conductor 的 Spec 从某张票起不再写"派 Worker"。
 - 处置：7ed67fa（C3.8、R4.10、C5.8）。未在真实派发里验证。
+- 后续（2026-11-28，`v1.0` 三项目 19 个有 transcript 的 Master）：18/19 正常派 Worker，唯一未派者 2.7 min 中止，三层塌缩归零。证据：`audit/reports/2026-11-28-v1.0.md` §3。
 
 ### F-002 Orca 的派发 preamble 会让 Master 认定自己是 Worker
 
 - 预期：Spec 指向 `roles/master.md`，身份门足以让它按 Master 行事。
 - 观察：4 个 Master 的 Spec 明确要求派 Worker，仍自己写了代码；它们的推理引用了 preamble 里"你是被派发的 worker，自己完成本任务"。
 - 处置：7ed67fa（master.md 身份门）。未在真实派发里验证。
+- 后续（2026-11-28，`v1.0`）：0 例因 preamble 误认身份而跳过派发。证据：`audit/reports/2026-11-28-v1.0.md` §3。
 
 ### F-003 flash Worker 的完成报告是可信的
 
 - 预期：小模型会虚报通过。
 - 观察：115 个报告里的数字有 101 个能和工具输出对上，没有相矛盾的。107 个首次完成里 87 个跑了测试且最后一次全过，1 个测试失败但在正文里说明了。但 146 个 `worker_done` 全部报 `succeeded`，没有人用过 `--outcome failed`。
 - 处置：7ed67fa（spec.md【结束】加 `--outcome failed`；报告可信这一点不需要处置）。未在真实派发里验证。
+- 后续（2026-11-28，`v1.0`）：模型分化明显——Claude Worker 共 22 次诚实使用 `--outcome failed`（size 超标、e2e 失败、额度耗尽等），但 flash Worker 仍为 0 次。证据：`audit/reports/2026-11-28-v1.0.md` §2–§3。
 
 ### F-004 Review 的形式成立，但挡不住行为错误
 
@@ -53,6 +56,7 @@
 - 预期：规则写了"Spec 必须写一句…"，Conductor 每次都会写。
 - 观察：第一个 flash Conductor 会话 10/10 份 Spec 带全部必写句，之后约一半，最后 14 份全没有。Master 和 Worker 只看 Spec，所以下游当天就变。
 - 处置：7ed67fa（必写句移入 master.md R12；`tools/spec_check.py`）。未在真实派发里验证。
+- 后续（2026-11-28，`v1.0`）：显著生效。Master Spec 重放 19/19（100%，含 flash Conductor 8/8）；Worker Spec 重放 103/110（93.6%，显著高于此前 54%）。证据：`audit/reports/2026-11-28-v1.0.md` §3。
 
 ### F-007 记录类规则在后期不再执行
 
@@ -65,6 +69,7 @@
 - 预期：Master 集成，Conductor 不碰代码。
 - 观察：最后一个 flash Conductor 会话跑了约 34 次 `git merge`，3 次替 Worker 提交工作区，2 次改源码解冲突。规则没有写 worktree 分支由谁合并。Fable 没有写产品代码。
 - 处置：7ed67fa（C1.4、C4.11、R6.3）。未在真实派发里验证。
+- 后续（2026-11-28，`v1.0`）：大幅收敛。`slacking-off` 与 `host-telemetry` 的 Conductor 产品代码写入均为 0；仅 `stackRPG` 偶发 1 次 Conductor 直接改源码修 bug。证据：`audit/reports/2026-11-28-v1.0.md` §3。
 
 ### F-009 agent 选了需要用户额外投入的方案，没有说明代价
 
@@ -83,6 +88,7 @@
 - 预期：检查点能拦住有问题的设计。
 - 观察：所有检查点的回复都是"同意"加补充，Fable 和 flash 都是。28 个 Master 用 `ask` 等了检查点。
 - 处置：7ed67fa（C3.7）。未在真实派发里验证。
+- 后续（2026-11-28，`v1.0`）：已改善。`PROJECT-126-L-1` 检查点出现实质改正；`host-telemetry` 的 flash Conductor 两次硬核验打回 Master 交付。证据：`audit/reports/2026-11-28-v1.0.md` §3。
 
 ### F-012 部分规则在 omp 下执行不了
 
@@ -100,12 +106,50 @@
 - 观察：`roles/conductor.md` 从 16.5 KB 涨到 29.4 KB，带日期的行从 8 行到 22 行；出现互相更正的并存条款、单次事故的实测数据、项目专属内容。`models.json` 一个订阅下有 42 条 notes，多数是某个项目的细节。有两条规则本身要求这样做：一条让 Conductor 把用户的每次追问"加一条"，一条把 notes 格式定为带日期。
 - 处置：7ed67fa（规则重写；`audit/lint.py`；AGENTS.md"改规则"）。未在真实派发里验证。
 
+## 2026-11-28 审计：`v0.9` → `v1.0` 跨项目对照（11-10 → 11-22）
+
+配置：`v0.9`（`7ed67fa`）123 派发，以 `omp / deepseek-v4.1-flash` + Cursor 为主；`v1.0`（`9ca115d`）268 派发，分两组对照——贵栈（`claude-fable-5-2` Conductor + `claude-opus-5-5` Master + Haiku/Sonnet Worker，`slacking-off` 84 派发、`stackRPG` 57 派发）与全 flash 栈（`omp / deepseek-v4.1-flash`，`host-telemetry` 68 派发），另附 `cats-toilet` 59 派发。证据均在 `audit/reports/2026-11-28-v1.0.md`。
+
+### F-014 独立 Review 在强模型与全 flash 桶下均稳定拦出真实缺陷
+
+- 预期：合并前由独立只读 Worker 审查，能挡住实现者自测盲区，但成本与跨模型收益未知。
+- 观察：`v1.0` 三项目共 11 个 Master 派了独立 Review Worker。强模型桶（Sonnet / Opus）拦出移动端遮挡阻断、12 条排版文案与 5 条“测试直接改状态绕过需求路径”；全 flash 互审（`host-telemetry`）同样拦出多个 P0/P1 缺陷并全部触发 Bounded Repair 闭环。
+- 处置：保留为现行核心机制；无需改规则。
+
+### F-015 同规则 `v1.0` 下，全 flash 的机械流程遵守率追平强模型，但判断与常识仍明显弱于 Fable
+
+- 预期：便宜模型在长会话里会再次丢掉规则。
+- 观察：配合 `tools/` 检查脚本后，`host-telemetry` 全 flash 栈 Master Spec 达标 8/8（100%）、`verify.py` 27 次、`ticket_check.py` 16 次、两次打回 Master、未释放终端 0 个；但对话中仍频繁出现常识与自主判断失误（无故停下、错算休眠唤醒时刻、僵化坚持 24h、未按要求发往远端执行）。强模型 Fable 桶在产品探索与判断上摩擦极低。
+- 处置：待通过 `pro` / `lite` 双档位（后续双 Bot）按任务性质分流，而非强求单一模型通吃。
+
+### F-016 `tools/ticket_check.py` 与 `C5.5` 互相冲突且存在需求段解析误报
+
+- 预期：`ticket_check.py` 能零误报重放并卡住关票质量。
+- 观察：`ticket_check.py` 仅认 `- ` 列表，导致用 `1.` 编号或引用段落写需求的 16 张 `HT-*` 票和 `PROJECT-126-L-1/L-2` 被误报为“需求段是空的”；同时 `C5.5` 要求把待用户审核项写成 `- [ ]` 清单，但 `ticket_check.py` 对任意 `- [ ]` 一律报错；`PENDING` 正则也误命中归档总结句。
+- 处置：待修（`v1.1` 修 `tools/ticket_check.py`）。
+
+### F-017 未释放终端回潮且 `user_requested` 与未清理新 worktree 混在一起
+
+- 预期：`C4.10` / `R8` 在结束前清空全部终端和 worktree。
+- 观察：`v1.0` 出现 22 个 `terminal_not_released`（`slacking-off` 16、`stackRPG` 3、`cats-toilet` 3），全部标为 `retained/owned user_requested`。经核对包含两种情况：用户主动接管对话触发 Orca custody 保护，以及新 worktree Worker 默认 `keepOpenByDefault` 未显式释放且已合并 worktree 未删。
+- 处置：待修（`audit.py` 拆分统计；`v1.1` 明确 `C4.10` / `R8` 释放非用户接管终端并清理已合并 worktree）。
+
+### F-018 静态单表 `models.json` 导致会话中途频繁口头切换订阅，且 Cursor 编排失败率极高
+
+- 预期：`models.json` 的静态 `routing` 足以指导各层选型。
+- 观察：三个项目中多次出现用户在会话中途反复手工调整订阅/额度边界（禁止调某订阅、临时全走便宜模型）；同时 Cursor 经 Orca 派发在 `v0.9`（7/8 失败）和 `v1.0`（6+ 次 stopped/closed）均表现出极高失败率，仍排在编码顺位第一造成空转。
+- 处置：待修（`v1.1` 新增本机订阅/额度感知只读工具，把 `models.json` 升级为按用途声明 + `pro`/`lite` 双 profile，并将 Cursor 移出日常编码池）。
+
+### F-019 项目技术决策污染个人 LifeOS 决策日志，且 Conductor 偶用宿主 subagent 导致审计缺口
+
+- 预期：所有决策进 `LifeOS/decision/<year>.md`，所有委托动作在 Orca 库可审计。
+- 观察：`LifeOS/decision/2026.md` 定位为个人生活决策库，被项目细节塞到 99 KB；`stackRPG` 实际把项目决策留在目标仓库 `docs/design/` 更合理。另 `stackRPG` Conductor 调用 5 次宿主内置 subagent 做调研，Orca 库与 `audit.py` 均不可见。
+- 处置：待修（`v1.1` 改 `C2.4` 将项目决策归入目标仓库；`C1.4`/`C4` 明确 Conductor 亦不调宿主 subagent，统一走 Orca 并记录 `rules=<VERSION>`）。
+
 ## 待验证
 
 还没有数据的问题。有了数据就写成一条发现，并从这里删掉。
 
 - 现有规则里哪些在起作用。办法：用只含不变量的极简版规则跑几张票，审计后对比。
-- Master 这一层让结果好了多少。LocalTune 最后一天没有 Worker 层，用户体感没有变差，但没有可比的质量指标。
-- 同一套规则在不同模型上的遵守率差多少。目前只有一个项目里前后两段的对比（F-005）。
-- 2026-11-09 这版规则改动本身没有在真实派发里跑过。
-- 2026-11-15 加的需求用例、注释与绕法检查、独立 Review 没有在真实派发里跑过。独立 Review 拦住了什么、每张票多花多少，没有数据。
+- Master 这一层在中小票（<300 行）上让结果好了多少，以及“直接实现 + 独立 Review”相对“Master + 单 Worker”的成本收益对比。
+- `v1.1`（`ticket_check.py` 修复、`model_pool.py` 订阅感知、项目决策归仓、全走 Orca、版本分桶）在真实派发里的效果。
