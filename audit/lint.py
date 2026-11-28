@@ -8,12 +8,15 @@ Usage: python3 audit/lint.py
 """
 
 import re
+import subprocess
 import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 FILES = [REPO / "SKILL.md", *sorted((REPO / "roles").glob("*.md")),
          *sorted((REPO / "references").glob("*.md"))]
+BEHAVIORAL_PREFIXES = ("SKILL.md", "roles/", "references/", "tools/")
+VERSION_RE = re.compile(r"^v(\d+)\.(\d+)(?:\.(\d+))?$")
 MAX_LINES = 200
 ID_ALLOW = {"UTF-8", "UTF-16"}
 
@@ -47,8 +50,28 @@ def defined_rules():
     return rules
 
 
+def check_version():
+    vfile = REPO / "VERSION"
+    if not vfile.is_file():
+        return ["VERSION: missing file"]
+    ver = vfile.read_text().strip()
+    if not VERSION_RE.match(ver):
+        return [f"VERSION: invalid format {ver!r} (expected v<major>.<minor>[.<patch>])"]
+    has_tag = subprocess.run(["git", "-C", str(REPO), "rev-parse", "-q", "--verify", f"refs/tags/{ver}"],
+                             capture_output=True).returncode == 0
+    if not has_tag:
+        return []
+    diff = subprocess.run(["git", "-C", str(REPO), "diff", "--name-only", ver],
+                          capture_output=True, text=True)
+    changed = [f for f in diff.stdout.splitlines()
+               if f == "SKILL.md" or f.startswith(BEHAVIORAL_PREFIXES[1:])]
+    if changed:
+        return [f"VERSION: behavioral files changed since {ver} ({', '.join(changed)}); bump VERSION"]
+    return []
+
+
 def main():
-    rules, problems = defined_rules(), []
+    rules, problems = defined_rules(), check_version()
     for path in FILES:
         lines = path.read_text().splitlines()
         rel = path.relative_to(REPO)

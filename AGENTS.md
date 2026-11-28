@@ -21,6 +21,7 @@
 | 路径 | 内容 | git |
 | --- | --- | --- |
 | `SKILL.md` | `/conductor` 入口和身份门 | 是 |
+| `VERSION` | 当前规则版本（与 git tag 对齐，如 `v1.0`） | 是 |
 | `roles/conductor.md` | Conductor 规则 | 是 |
 | `roles/master.md` | Master 规则 | 是 |
 | `references/` | 按需读取的规则：Spec、Review、Orca、断线、交接、夜间休眠、实验类工作；`claude-*.md` 只适用于 Claude | 是 |
@@ -44,3 +45,12 @@ Worker 没有规则文件：它只读 Master 写的 Spec（模板在 `references
 5. `roles/` 和通用 reference 不假设某个 agent。只适用于一个 agent 的做法写进以它命名的 reference（如 `references/claude-usage.md`）或 `models.json` 的 `agents`；只适用于一类工作的写进对应 reference（如 `references/experiments.md`）。
 6. 一次事故不直接变成规则。先记成发现；重复出现或后果严重时再改规则，并优先改成 `tools/` 里的检查或审计检查项。工具只做只读检查、不过就非零退出，规则里引用它；不写替 session 做决定的工具。
 7. 被派发的 session 和 Conductor 不改规则文件。规则在维护本仓库的 session 里改，改完跑 `python3 audit/lint.py`，由用户看过再 commit。
+
+## 版本
+
+版本号记在 `VERSION`，与 git tag 一一对应（轻量 tag，供 `audit/audit.py --since <tag>` 直接取数）。
+
+1. 只在改变 agent 行为时升版本：修改 `SKILL.md`、`roles/`、`references/`，或 `tools/` 里改变校验语义的代码。只改 `audit/`、`AGENTS.md`、`models.example.json` 或本机 `models.json` 不升版本。
+2. 迭代节奏：小步规则调整升次版本（`v1.0` → `v1.1`，每次 1–3 条原子增删改，commit message 引用 `F-xxx`）；结构性改动升主版本（`v2.0`）。
+3. 发版动作：改完规则后更新 `VERSION`、跑 `python3 audit/lint.py` 通过、commit，再打对应 git tag（`git tag v1.x`）。`lint.py` 会在行为文件相对当前 `VERSION` tag 有改动却未升版本时报错。
+4. 回滚：真实任务审计发现同模型桶下退步时，`git revert` 对应提交，升新版本号发版（不覆盖旧 tag），并把被否决的改法和原因记入 `audit/findings.md`。
