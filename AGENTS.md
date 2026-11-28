@@ -27,7 +27,7 @@
 | `references/` | 按需读取的规则：Spec、Review、Orca、断线、交接、夜间休眠、实验类工作；`claude-*.md` 只适用于 Claude | 是 |
 | `models.example.json` | 模型配置模板 | 是 |
 | `models.json` | 本机订阅与偏好（模型 ID、effort、限制）、各角色的派发顺序、agent 和 Orca 的坑 | 否 |
-| `tools/` | 规则引用的只读检查：`spec_check.py`（派发前查 Spec）、`verify.py`（commit 在目标分支、CI 通过、改动范围）、`ticket_check.py`（关票前查票）；`claude_usage.py` 读 Claude 订阅额度 | 是 |
+| `tools/` | 规则引用的只读检查：`spec_check.py`（派发前查 Spec）、`verify.py`（commit 在目标分支、CI 通过、改动范围）、`ticket_check.py`（关票前查票）、`model_pool.py`（按本机已装 CLI 与实时额度筛选候选模型）；`claude_usage.py` 读 Claude 订阅额度 | 是 |
 | `audit/` | 审计说明（`README.md`）和只读脚本（`audit.py` 取数，`lint.py` 查规则文本）；用户说"做 audit"时读 `audit/README.md` | 是 |
 | `audit/findings.md` | 历次审计的发现（日期、模型配置、预期与实测）。只在做 audit 或改规则时读，其他情况忽略 | 是 |
 | `audit/reports/` | 历次审计报告 | 否 |

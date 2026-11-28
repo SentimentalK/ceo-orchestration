@@ -91,7 +91,7 @@ Orca 在 Spec 前注入的 preamble 把所有被派发的 session 都称作 work
 1. 按依赖把任务分成多个波次。同一波次中的任务互相独立。
 2. 互相独立的任务并行派发。写入范围相交的任务串行派发。
 3. 并行写入时，每个 Worker 使用一个隔离 Worktree。由你负责集成。
-4. 按 `models.json` 的 `routing` 选择 Worker 模型，并遵守其中的 `constraints`。
+4. 派发前运行 `tools/model_pool.py --profile <pro|lite> --role <用途> --repo <public|private>` 核对本机当前可用订阅与额度（profile 按 Spec 要求，未写默认 `pro`），按返回顺序选择 Worker 模型，并遵守 `models.json` 中的 `constraints`。
 5. 返工使用同一个 Worker session。新任务使用新的 Worker session。
 6. Worker 报告额度失败时，先确认它已经停止，再按 `models.json` `routing` 的顺序换下一个模型，重新派发同一个 Task。
 7. 执行 Orca 命令时，遵守 `references/orca.md`。
@@ -143,7 +143,7 @@ Orca 在 Spec 前注入的 preamble 把所有被派发的 session 都称作 work
 结束前，在条件允许时完成三件事：
 
 1. 按 R7 写回当前状态、证据和未完成项。
-2. 按 `references/orca.md` 处置所有 Worker 终端。
+2. 按 `references/orca.md` 释放所有非用户接管的 Worker 终端（含新建 worktree 默认保持打开的终端），并清理已合并的临时 worktree。
 3. 输出最终报告：已完成项、证据、未完成项和原因。
 
 除了 Spec 要求的设计检查点（R12.4），不等待回复。

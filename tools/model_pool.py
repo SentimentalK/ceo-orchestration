@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Read-only check of available model plans against live Orca CLI & account quotas.
+
+Usage:
+  model_pool.py [--config models.json] [--json]
+  model_pool.py --profile <pro|lite> --role <role> [--repo <public|private>] [--json]
+
+Reads plan purposes/policies from models.json and probes live machine state via
+`orca agent installed --json` and `orca account list --json`. Exits 1 when a
+filtered query has zero available candidates.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+DEFAULT_CONFIG = REPO / "models.json"
+DEFAULT_THRESHOLD = 95
+
+ACCOUNT_KEY_MAP = {
+    "claude": "claude",
+    "codex": "codex",
+    "cursor": "cursor",
+    "opencode-go": "opencodeGo",
+    "opencodeGo": "opencodeGo",
+    "kimi": "kimi",
+    "minimax": "minimax",
+    "grok": "grok",
+    "zcode": "zcode",
+    "muse": "muse",
+}
+
+
+def resolve_orca():
+    env = os.environ.get("ORCA_CLI_COMMAND")
+    if env:
+        return env
+    if os.environ.get("ORCA_DEV_REPO_ROOT") and shutil.which("orca-dev"):
+        return "orca-dev"
+    if shutil.which("orca-ide"):
+        return "orca-ide"
+    # Only use bare `orca` when inside an Orca-managed session (avoid GNOME /usr/bin/orca)
+    orca_bin = shutil.which("orca")
+    if orca_bin and orca_bin != "/usr/bin/orca":
+        return orca_bin
+    return None
+
+
+def run_orca_json(orca_cmd, *args):
+    if not orca_cmd:
+        return None, "orca CLI not found"
+    try:
+        p = subprocess.run([orca_cmd, *args, "--json"], capture_output=True, text=True, timeout=15)
+    except Exception as e:
+        return None, str(e)
+    if p.returncode != 0:
+        err = (p.stderr or p.stdout or "").strip().splitlines()
+        return None, err[-1] if err else f"exit {p.returncode}"
+    try:
+        return json.loads(p.stdout), None
+    except ValueError as e:
+        return None, f"invalid json: {e}"
+
+
+def account_state(plan, accounts_map, threshold):
+    acct_key = plan.get("account_key")
+    if not acct_key:
+        acct_key = ACCOUNT_KEY_MAP.get(plan.get("provider") or plan.get("agent"))
+    if not acct_key or not accounts_map:
+        return "unknown", None, {}
+    entry = accounts_map.get(acct_key)
+    if not isinstance(entry, dict):
+        return "unknown", None, {}
+    status = entry.get("status")
+    usage = {}
+    for w in ("session", "weekly", "monthly"):
+        val = entry.get(w)
+        if isinstance(val, dict) and val.get("usedPercent") is not None:
+            usage[w] = val["usedPercent"]
+    if status != "ok":
+        return "unavailable", entry.get("error") or status, usage
+    max_pct = max(usage.values()) if usage else None
+    if max_pct is not None and max_pct >= threshold:
+        return "exhausted", f"usage {max_pct}% >= {threshold}%", usage
+    return "ok", None, usage
+
+
+def evaluate_plans(cfg, installed_agents, accounts_map, threshold):
+    out = {}
+    for name, plan in (cfg.get("plans") or {}).items():
+        agent = plan.get("agent")
+        cli_ok = (agent in installed_agents) if installed_agents is not None else True
+        acct_status, acct_reason, usage = account_state(plan, accounts_map, threshold)
+        reasons = []
+        if not cli_ok:
+            reasons.append(f"agent '{agent}' not installed")
+        if acct_status == "unavailable":
+            reasons.append(f"account unavailable: {acct_reason}")
+        elif acct_status == "exhausted":
+            reasons.append(f"quota exhausted: {acct_reason}")
+        if plan.get("enabled") is False:
+            reasons.append("disabled in models.json")
+        out[name] = {
+            "name": name,
+            "agent": agent,
+            "tier": plan.get("tier", "standard"),
+            "purpose": plan.get("purpose", ""),
+            "allowed_repos": plan.get("allowed_repos", "all"),
+            "available": not reasons,
+            "reasons": reasons,
+            "usage": usage,
+            "models": plan.get("models") or [],
+        }
+    return out
+
+
+def format_dispatch_args(agent, model_id, effort, agents_cfg):
+    if not effort:
+        return f"--agent {agent} --model {model_id}"
+    spec = (agents_cfg.get(agent) or {}).get("effort", "")
+    if "后缀" in spec and "--effort" in spec and "不传" in spec:
+        return f"--agent {agent} --model {model_id}-{effort}"
+    if "传不了 effort" in spec:
+        return f"--agent {agent} --model {model_id}"
+    return f"--agent {agent} --model {model_id} --effort {effort}"
+
+
+def resolve_candidates(cfg, plan_states, profile_name, role_name, repo_vis):
+    profiles = cfg.get("profiles") or {}
+    if profile_name:
+        if profile_name not in profiles:
+            raise SystemExit(f"unknown profile: {profile_name} (available: {', '.join(profiles) or 'none'})")
+        prof = profiles[profile_name]
+        allowed_tiers = set(prof.get("allowed_tiers") or [])
+        routing = prof.get("routing") or cfg.get("routing") or {}
+    else:
+        allowed_tiers = set()
+        routing = cfg.get("routing") or {}
+
+    if role_name not in routing:
+        raise SystemExit(f"unknown role: {role_name} (available: {', '.join(routing)})")
+
+    default_effort = cfg.get("default_effort", "high")
+    agents_cfg = cfg.get("agents") or {}
+    candidates, skipped = [], []
+    for entry in routing[role_name]:
+        parts = [p.strip() for p in entry.split("/", 1)]
+        if len(parts) != 2:
+            skipped.append({"entry": entry, "reason": "invalid format (expected 'Plan / model_id')"})
+            continue
+        pname, model_id = parts
+        pstate = plan_states.get(pname)
+        if not pstate:
+            skipped.append({"entry": entry, "reason": f"plan '{pname}' not defined"})
+            continue
+        if allowed_tiers and pstate["tier"] not in allowed_tiers:
+            skipped.append({"entry": entry, "reason": f"tier '{pstate['tier']}' excluded by profile '{profile_name}'"})
+            continue
+        if repo_vis == "private" and pstate["allowed_repos"] == "public_only":
+            skipped.append({"entry": entry, "reason": "public_only plan disallowed for private repo"})
+            continue
+        if not pstate["available"]:
+            skipped.append({"entry": entry, "reason": "; ".join(pstate["reasons"])})
+            continue
+        m_cfg = next((m for m in pstate["models"] if m.get("id") == model_id), {})
+        effort = m_cfg.get("effort", default_effort)
+        candidates.append({
+            "plan": pname,
+            "tier": pstate["tier"],
+            "agent": pstate["agent"],
+            "model": model_id,
+            "effort": effort,
+            "usage": pstate["usage"],
+            "args": format_dispatch_args(pstate["agent"], model_id, effort, agents_cfg),
+        })
+    return candidates, skipped
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", default=str(DEFAULT_CONFIG))
+    ap.add_argument("--profile", help="profile name from models.json (e.g. pro, lite)")
+    ap.add_argument("--role", help="routing role name (e.g. Master, 编码、测试、脚本)")
+    ap.add_argument("--repo", choices=("public", "private"), default="public")
+    ap.add_argument("--threshold", type=int, default=DEFAULT_THRESHOLD)
+    ap.add_argument("--json", action="store_true", dest="as_json")
+    args = ap.parse_args()
+
+    cfg_path = Path(args.config)
+    if not cfg_path.is_file():
+        sys.exit(f"config not found: {cfg_path}")
+    cfg = json.loads(cfg_path.read_text())
+
+    orca = resolve_orca()
+    inst_data, inst_err = run_orca_json(orca, "agent", "installed")
+    acct_data, acct_err = run_orca_json(orca, "account", "list")
+    installed = {a["id"] for a in (inst_data or {}).get("result", {}).get("agents", [])} if inst_data else None
+    acct_res = (acct_data or {}).get("result") or {}
+    accounts_map = acct_res.get("rateLimits") if isinstance(acct_res.get("rateLimits"), dict) else {}
+
+    plan_states = evaluate_plans(cfg, installed, accounts_map, args.threshold)
+    probe_warnings = [e for e in (inst_err, acct_err) if e]
+
+    if args.role:
+        candidates, skipped = resolve_candidates(cfg, plan_states, args.profile, args.role, args.repo)
+        payload = {
+            "profile": args.profile,
+            "role": args.role,
+            "repo": args.repo,
+            "candidates": candidates,
+            "skipped": skipped,
+            "probe_warnings": probe_warnings,
+        }
+        if args.as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"profile={args.profile or 'default'} role={args.role} repo={args.repo}")
+            if candidates:
+                for i, c in enumerate(candidates, 1):
+                    u = f" usage={c['usage']}" if c["usage"] else ""
+                    print(f"  {i}. [{c['plan']} ({c['tier']})] {c['args']}{u}")
+            else:
+                print("  NO AVAILABLE CANDIDATES")
+            for s in skipped:
+                print(f"  skip: {s['entry']} ({s['reason']})")
+            for w in probe_warnings:
+                print(f"  warn: {w}")
+        sys.exit(0 if candidates else 1)
+
+    payload = {
+        "installed_agents": sorted(installed) if installed is not None else None,
+        "plans": plan_states,
+        "profiles": list((cfg.get("profiles") or {}).keys()),
+        "probe_warnings": probe_warnings,
+    }
+    if args.as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"installed agents: {', '.join(payload['installed_agents']) if payload['installed_agents'] is not None else 'unknown'}")
+        print(f"profiles: {', '.join(payload['profiles']) or 'none'}")
+        for p in plan_states.values():
+            state = "OK" if p["available"] else "SKIP (" + "; ".join(p["reasons"]) + ")"
+            u = f" usage={p['usage']}" if p["usage"] else ""
+            print(f"  - {p['name']} [{p['tier']}, {p['agent']}, {p['allowed_repos']}]: {state}{u}")
+            if p["purpose"]:
+                print(f"      purpose: {p['purpose']}")
+        for w in probe_warnings:
+            print(f"  warn: {w}")
+
+
+if __name__ == "__main__":
+    main()

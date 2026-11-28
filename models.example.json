@@ -1,23 +1,27 @@
 {
-  "_doc": "复制为 models.json（不进 git）后按本机订阅修改。plans 是订阅与偏好：模型、effort、额度、坑；agents 说明每个 Orca agent 的差异：怎么列模型、怎么传 effort、额度怎么读、transcript 在哪；没有对应办法的写\"无\"。偏好跟 plan 走，换 agent 只改 plan.agent。effort 没写时用 default_effort；agent 传不了 effort 时照常派发，以该 agent 自己的默认运行。routing 是各角色、各用途的派发顺序（plan / model）。constraints 是选模型时必须遵守的限制。notes 只写该 plan 的 agent 或模型本身的坑，orca_notes 只写 Orca 命令的坑，格式都是\"现象 → 绕法\"；目标仓库的坑不写在这里。一个 plan 额度用完时跳过它的全部模型。精确 ID 用 agents.<agent>.list_models 查，不凭记忆写。",
+  "_doc": "复制为 models.json（不进 git）后按本机订阅修改。plans 声明每个订阅买来干嘛的（purpose）、档位（tier: pro / lite / specialized）、仓库可见性（allowed_repos: all / public_only）、对应 Orca account_key、模型与坑；profiles 定义按档位（如 pro / lite）的派发顺序，派发前由 tools/model_pool.py 结合本机已装 CLI 与实时额度筛选，自动跳过未登录、已卸载或满额的订阅。agents 说明每个 Orca agent 的差异。effort 没写时用 default_effort。notes 只写该 plan 的 agent 或模型本身的坑，orca_notes 只写 Orca 命令的坑，格式都是\"现象 → 绕法\"；目标仓库的坑不写在这里。精确 ID 用 agents.<agent>.list_models 查，不凭记忆写。",
   "default_effort": "high",
   "plans": {
-    "<订阅名>": {
-      "agent": "<Orca agent id，例如 cursor / omp / codex>",
-      "quota": "<独立，或与谁共用>",
+    "<便宜订阅名>": {
+      "agent": "<Orca agent id，例如 omp>",
+      "account_key": "<orca account list 里的 key，例如 opencodeGo>",
+      "tier": "lite",
+      "allowed_repos": "public_only",
+      "purpose": "<买这个订阅的目的，例如：便宜主力编码与 lite 全栈，限定只用指定模型>",
+      "quota": "独立",
       "models": [
         {
           "id": "<精确模型 ID>"
-        },
-        {
-          "id": "<另一个 ID>",
-          "effort": "<只在偏离 default_effort 时写>"
         }
       ],
       "notes": []
     },
     "Claude": {
       "agent": "claude",
+      "account_key": "claude",
+      "tier": "pro",
+      "allowed_repos": "all",
+      "purpose": "高难架构、探索型产品设计、私有仓库与视觉/高风险 Review",
       "quota": "与 Conductor / Master 共用，留余量",
       "models": [
         {
@@ -31,58 +35,83 @@
         }
       ],
       "notes": []
+    },
+    "<专项订阅名>": {
+      "agent": "<Orca agent id，例如 cursor>",
+      "account_key": "<orca account list 里的 key，例如 cursor>",
+      "tier": "specialized",
+      "allowed_repos": "all",
+      "purpose": "<额度有限的专项用途，例如画图/美术，不进日常编码池>",
+      "quota": "独立，额度有限",
+      "models": [
+        {
+          "id": "<精确模型 ID>"
+        }
+      ],
+      "notes": []
     }
   },
   "agents": {
     "cursor": {
       "list_models": "cursor-agent --list-models",
       "effort": "写进模型 ID 后缀：--model <id>-<effort>，例如 grok-4.7-high；不传 --effort",
-      "usage": "无",
+      "usage": "orca account list --json (cursor)",
       "transcripts": "~/.cursor/chats/，本地没有 token 数"
     },
     "omp": {
       "list_models": "omp models <provider>",
-      "effort": "Orca 对 omp 只接受 --model，传不了 effort",
-      "usage": "无；单次花费在 transcript 的 usage.cost 里",
+      "effort": "--model <id> --effort <effort>（或模型选择器 provider/model:level）",
+      "usage": "orca account list --json (opencodeGo)；单次花费在 transcript 的 usage.cost 里",
       "transcripts": "~/.omp/agent/sessions/<工作区>/<时间>_<id>.jsonl"
     },
     "claude": {
       "list_models": "固定 ID：claude-opus-5-5 / claude-sonnet-5-5 / claude-haiku-5-5",
       "effort": "--model <id> --effort <effort>",
-      "usage": "tools/claude_usage.py，规则见 references/claude-usage.md",
+      "usage": "orca account list --json (claude) 或 tools/claude_usage.py，规则见 references/claude-usage.md",
       "transcripts": "~/.claude/projects/<工作区>/<session>.jsonl"
     }
   },
   "constraints": [
-    "<例：私有仓库只用某些订阅的模型>"
+    "<例：私有仓库只用 allowed_repos=all 的订阅>"
   ],
+  "profiles": {
+    "pro": {
+      "description": "主力档：高难判断与私有仓库优先用 pro，公开仓库日常编码可混用 lite 省钱",
+      "allowed_tiers": ["pro", "lite"],
+      "routing": {
+        "Conductor": ["Claude / <最强的模型 ID>"],
+        "续跑 Conductor": ["Claude / claude-opus-5-5", "<便宜订阅名> / <精确模型 ID>"],
+        "Master": ["Claude / claude-opus-5-5", "<便宜订阅名> / <精确模型 ID>"],
+        "编码、测试、脚本": ["<便宜订阅名> / <精确模型 ID>", "Claude / claude-haiku-5-5"],
+        "看图": ["Claude / claude-sonnet-5-5"],
+        "困难实现、高风险 Review": ["Claude / claude-opus-5-5"],
+        "独立 Review": ["<便宜订阅名> / <精确模型 ID>", "Claude / claude-sonnet-5-5"],
+        "自主 Worker": ["Claude / claude-sonnet-5-5"]
+      }
+    },
+    "lite": {
+      "description": "省钱全栈档：即使本机有 pro 订阅，所有角色也只走 lite 便宜池",
+      "allowed_tiers": ["lite"],
+      "routing": {
+        "Conductor": ["<便宜订阅名> / <精确模型 ID>"],
+        "续跑 Conductor": ["<便宜订阅名> / <精确模型 ID>"],
+        "Master": ["<便宜订阅名> / <精确模型 ID>"],
+        "编码、测试、脚本": ["<便宜订阅名> / <精确模型 ID>"],
+        "困难实现、高风险 Review": ["<便宜订阅名> / <精确模型 ID>"],
+        "独立 Review": ["<便宜订阅名> / <精确模型 ID>"],
+        "自主 Worker": ["<便宜订阅名> / <精确模型 ID>"]
+      }
+    }
+  },
   "routing": {
-    "Conductor": [
-      "Claude / <最强的模型 ID>"
-    ],
-    "续跑 Conductor": [
-      "Claude / claude-opus-5-5"
-    ],
-    "Master": [
-      "Claude / claude-opus-5-5"
-    ],
-    "编码、测试、脚本": [
-      "<订阅名> / <精确模型 ID>",
-      "Claude / claude-haiku-5-5"
-    ],
-    "看图": [
-      "Claude / claude-sonnet-5-5"
-    ],
-    "困难实现、高风险 Review": [
-      "Claude / claude-opus-5-5"
-    ],
-    "独立 Review": [
-      "<与 Master 不同的模型>",
-      "Claude / claude-sonnet-5-5"
-    ],
-    "自主 Worker": [
-      "Claude / claude-sonnet-5-5"
-    ]
+    "Conductor": ["Claude / <最强的模型 ID>"],
+    "续跑 Conductor": ["Claude / claude-opus-5-5", "<便宜订阅名> / <精确模型 ID>"],
+    "Master": ["Claude / claude-opus-5-5", "<便宜订阅名> / <精确模型 ID>"],
+    "编码、测试、脚本": ["<便宜订阅名> / <精确模型 ID>", "Claude / claude-haiku-5-5"],
+    "看图": ["Claude / claude-sonnet-5-5"],
+    "困难实现、高风险 Review": ["Claude / claude-opus-5-5"],
+    "独立 Review": ["<便宜订阅名> / <精确模型 ID>", "Claude / claude-sonnet-5-5"],
+    "自主 Worker": ["Claude / claude-sonnet-5-5"]
   },
   "orca_notes": []
 }

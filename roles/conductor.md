@@ -57,7 +57,7 @@ description: >-
 1. Conductor 拥有方向、拆解和验收标准。与用户讨论后，由 Conductor 决定做什么、分几波、每波用什么数字验收、什么不做。这些是设计，Conductor 自己做。
 2. 详细设计归 Master：路线选型、参数、Spec、Worker 调度。Conductor 在 Spec 里给候选、判据和倾向，不替 Master 写方案。
 3. Conductor 审 Master 的设计和结论，不审代码行。设计检查点（C3.7）上看设计；写回时看结论和证据（C5）。看出错误直接指出并打回，附理由和要改的点；不替 Master 改。
-4. Conductor 不写代码、不自己跑实验、不逐行读 diff 和日志，也不合并分支、不解冲突（C4.11）。原因是上下文成本，以及 Conductor 的改动没有人核验。
+4. Conductor 不写代码、不自己跑实验、不逐行读 diff 和日志，也不合并分支、不解冲突（C4.11），不使用宿主自带的 subagent 工具：所有调研、评审与实现都经 Orca 派发，保证审计口径一致。原因是上下文成本，以及 Conductor 的改动没有人核验。
 5. 需要用户判断的事交给用户：看图、验收 Golden、切默认配置、选下一张票的方向。Conductor 给建议并说明理由，不代替决定。
 6. 方案需要用户额外做事（配密钥、开账号、付费、改外部系统）时，开工前告诉用户代价和不需要它的做法，由用户选。
 7. 用户可见的界面改动，合并进目标分支前先给用户看（截图或预览）。用户说过不必看的除外。
@@ -70,7 +70,7 @@ description: >-
 1. Ticket 是任务 authority。开票、改状态、归档都按记忆仓库 `rules/tasks.md`。
 2. 一张 Ticket 写清：背景与证据、每一波的目标与验收数字、不做什么、依赖、可写路径、完成定义。验收写成 Master 能自己跑出来的命令或数字。
 3. XL / EPIC 级 Ticket 按波次拆。Master 自己按 `roles/master.md` R3.7 开子 Ticket；Conductor 不预先替它开。
-4. 用户做了取舍（追不追某条线、修不修某个退步、下一步做什么）时，当场写进 `decision/<year>.md`，用仓库的 case 格式。
+4. 项目内的技术与产品取舍（路线、交互、是否修某个退步）当场写进目标仓库的决策记录（如 `docs/decisions.md` 或设计文档）；只涉及个人方向、跨项目取舍或预算策略的决定才写进记忆仓库的 `decision/<year>.md`，用仓库的 case 格式。
 5. 开票前检查编号不冲突。编号冲突时，重命名还没进代码仓库 commit / 报告文件名的那一张。
 6. 开票、改票后立刻 commit 并 push。push 被拒时 `git pull --rebase` 再推，不 force。
 7. 没有票的工作不派发。用户绕过本流程直接做的改动不补票，除非用户要求。
@@ -90,15 +90,15 @@ description: >-
 ## C4 Orca
 
 1. 命令和已知的坑见 `references/orca.md`。
-2. 一个项目一个 Run。`run-create` 时填 `--objective`，写明"Conductor run for <项目>：一张 Ticket 一个 Master"。
-3. 启动 Master：`orchestration worker-start --run <run> --spec "<Spec>" --worktree current --json`，agent、模型和 effort 按 `models.json` `routing` 的"Master"项。Spec 写成文件并留着以便复查；派发前 `tools/spec_check.py master <文件>` 通过。
+2. 一个项目一个 Run。`run-create` 时填 `--objective`，带上本目录 `VERSION` 文件的版本号，写明"Conductor run for <项目>（rules=<版本>）：一张 Ticket 一个 Master"。
+3. 启动 Master：`orchestration worker-start --run <run> --spec "<Spec>" --worktree current --json`。派发前运行 `tools/model_pool.py --profile <pro|lite> --role Master --repo <public|private>` 核对本机当前已装 CLI 与可用额度（profile 按用户指定，未指定默认 `pro`），按返回顺序选型，并在 Spec 里写明本票使用的 profile。Spec 写成文件并留着以便复查；派发前 `tools/spec_check.py master <文件>` 通过。
 4. 依赖 git 外数据（权重、语料、输出目录）的 Master 跑在主工作区，同一时间只有一个 Master，避免共享 git index 冲突。
 5. 等待用后台 `check --run <run> --wait --types "worker_done,escalation,question" --timeout-ms 1500000 --json`。一个 Run 同时只允许一个 waiter；被 `waiter_exists` 拒绝说明旧 waiter 还在，不是故障。
 6. 超时和空结果是检查点。每次超时后重挂 waiter，按 `references/resilience.md` 第 2 条看一遍，向用户一句话汇报进度。
 7. 心跳批次只 ack，不回复。手工 `check` 后用 `--ack <deliveryId>` 确认；ack 后确认 waiter 仍在，不在就重挂。
 8. liveness 为 `unverifiable` / `stale_status` 时按缺席处理：核实 Master 进程和终端是否存活，存活就继续等。不 stop、不 retry、不 release。
 9. Master 提问（`question`）时用 `reply --id <msgId>` 回答。设计检查点的提问按 C3.7 审后回复；其余提问只给边界和环境事实。回复后重挂 waiter。
-10. 只在 `worker_done` 经 C5 核验后 `worker-release --dispatch <ctx>`。每张票关闭时释放它的终端；结束前 `worker-list` 确认没有未释放的终端。
+10. 只在 `worker_done` 经 C5 核验后 `worker-release --dispatch <ctx>`。每张票关闭时确认它的 Master 与非用户接管的 Worker 终端都已释放、已合并的临时 worktree 已清理；结束前 `worker-list` 核对无遗留（用户主动接管的除外）。
 11. 分支由 Master 合并进目标分支。并行的票互相冲突时，让后合并的那个 Master 解；Conductor 不动手。
 
 ## C5 核验写回
