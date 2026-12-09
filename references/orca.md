@@ -43,7 +43,13 @@
 ## Worktree
 
 1. `--worktree current` 绑的是主仓库的 Orca 文件夹上下文，在 worktree 目录下执行也一样。要让 session 在已有 worktree 里干活，用 `--worktree path:<绝对路径>`，或起来后让它 `cd` 到绝对路径做全部操作。
-2. 新 worktree 用 `--worktree new-top-level --name <name>`。它可能从旧 commit 建，也没有被 gitignore 的依赖目录：Spec 要求开工先对齐基线、装依赖。
+2. 新 worktree 用 `--worktree new-top-level --name <name>`。它可能从旧 commit 建，也没有被 gitignore 的依赖目录：Spec 要求开工先对齐基线、补全非登录 shell 的 `PATH` 与不在 git 里的运行资产路径。
+3. worktree 分支合入目标分支后立即删除临时 worktree，不等到整轮会话结束。
+
+## 远程主机与清理
+
+1. 向本机或远端主机派发重编译/测试任务前，先运行 `tools/host_capacity.py --host <主机>`；非零退出时不新增重并发，按其推荐的并发数与构建线程数限制执行。工具优先查 `host-telemetry`（默认源码位置 `~/codes/host-telemetry`）指标，未配后端时自动降级实时探针。
+2. 临时借用远端主机执行项目前，先运行 `tools/remote_clean_check.py snapshot --host <主机> --project <项目>` 落盘基线；项目交付后清除临时仓库、工具链与 worktree，再运行 `tools/remote_clean_check.py check --host <主机> --project <项目>` 核验零残留，有系统包残留时将卸载命令交给用户。
 
 ## 定时与自动续跑
 

@@ -1,6 +1,9 @@
 {
   "_doc": "复制为 models.json（不进 git）后按本机订阅修改。plans 声明每个订阅买来干嘛的（purpose）、档位（tier: pro / lite / specialized）、仓库可见性（allowed_repos: all / public_only）、对应 Orca account_key、模型与坑；profiles 定义按档位（如 pro / lite）的派发顺序，派发前由 tools/model_pool.py 结合本机已装 CLI 与实时额度筛选，自动跳过未登录、已卸载或满额的订阅。agents 说明每个 Orca agent 的差异。effort 没写时用 default_effort。notes 只写该 plan 的 agent 或模型本身的坑，orca_notes 只写 Orca 命令的坑，格式都是\"现象 → 绕法\"；目标仓库的坑不写在这里。精确 ID 用 agents.<agent>.list_models 查，不凭记忆写。",
   "default_effort": "high",
+  "telemetry": {
+    "vm_url": ""
+  },
   "plans": {
     "<便宜订阅名>": {
       "agent": "<Orca agent id，例如 omp>",

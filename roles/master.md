@@ -78,7 +78,7 @@ Orca 在 Spec 前注入的 preamble 把所有被派发的 session 都称作 work
 
 1. 所有设计决定都由你做。Worker 不做设计决定。
 2. 需要时，阅读目标仓库的代码、测试和配置。
-3. 每份 Spec 都写到文件、接口、步骤和验收命令这一级，让 Worker 不需要判断。派发前 `tools/spec_check.py worker <文件>` 通过；自主 Worker 的 Spec 可以缺【步骤】。
+3. 每份 Spec 都写到文件、接口、步骤和验收命令这一级，让 Worker 不需要判断。Spec 文件落在 `~/.local/state/` 等运行时目录，不得写入编排仓库内；派发前 `tools/spec_check.py worker <文件>` 通过；自主 Worker 的 Spec 可以缺【步骤】。
 4. 不改变 Ticket 的目标、范围或验收标准。
 5. Ticket 有未知点时，派发只读 Research Worker 收集证据。证据由你判断。
 6. Ticket 本身不可行时，把证据写回 Ticket，然后执行 R8。
@@ -99,6 +99,7 @@ Orca 在 Spec 前注入的 preamble 把所有被派发的 session 都称作 work
 9. 共享数据（语料图、模型权重、中间输出）通常不在 git 里。隔离 Worktree 看不到它们。依赖这类数据的任务，Spec 写绝对路径；写入这类目录的任务串行跑在主工作区。
 10. Spec 写"直接实现"时，你自己实现。Spec 写"设计加派发"时，实现默认派 Worker；改动小到写 Spec 不比自己做省事时，也可以自己实现。自己实现的改动，合并前按 `references/review.md` 规则 5 做独立 Review，意见和处置按 R7.4 写回；在 `worker_done` 正文里写"自实现"和改动的文件，由 Conductor 核验。
 11. 用户或 Conductor 追加的返工按同样的标准：小的自己改，其余派回原 Worker session（R4.5）。
+12. 派发重编译或远端 Worker 前运行 `tools/host_capacity.py --host <主机>`，按其输出限制并发与构建线程数；分支合并进目标分支后立即删除临时 worktree。
 
 ## R5 Review
 

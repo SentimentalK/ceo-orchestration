@@ -146,6 +146,28 @@
 - 观察：`LifeOS/decision/2026.md` 定位为个人生活决策库，被项目细节塞到 99 KB；`stackRPG` 实际把项目决策留在目标仓库 `docs/design/` 更合理。另 `stackRPG` Conductor 调用 5 次宿主内置 subagent 做调研，Orca 库与 `audit.py` 均不可见。
 - 处置：待修（`v1.1` 改 `C2.4` 将项目决策归入目标仓库；`C1.4`/`C4` 明确 Conductor 亦不调宿主 subagent，统一走 Orca 并记录 `rules=<VERSION>`）。
 
+## 2026-12-08 观察：远程主机借用与并发过载（`echolet` 远程执行）
+
+配置：Conductor 为 Antigravity；Master 与 Worker 均为 `omp / opencode-go/deepseek-v4.1-flash`，规则版本 `v1.1`。远端借用 4 核 23 GiB ARM64 服务器（常驻 k3s 集群，空闲可用内存 ~13 GiB）。
+
+### F-020 盲发多路重编译打挂小规格远端主机
+
+- 预期：Master 把多路定向修复并行派发到远端主机即可加速收尾。
+- 观察：Master 在 4 核 ARM64 远端主机上一次性并行派发 3 个 Rust 修复 Worker，未检查目标主机实时压力与并发上限，导致远端 Orca runtime 失联（`remote_runtime_unavailable`），3 个远端 Worker 无法回收，Master 被迫改回自实现兜底。后续改为单并发 + `CARGO_BUILD_JOBS=2` 后连续 4 张票均稳定完成。
+- 处置：`v1.2` 新增只读容量门禁 `tools/host_capacity.py`（优先查 `host-telemetry` PSI 与内存指标，无后端时降级实时探针），并在 `references/orca.md` 与 `roles/master.md` R4.12 要求派发重编译前执行。
+
+### F-021 借用远端主机缺少基线快照与合并即清闭环，依赖上下文记忆易残留
+
+- 预期：项目结束后靠会话记录清理远端 worktree、工具链与临时包。
+- 观察：跨多张票推进时远端累计残留 6 个未删 worktree；临时安装的依赖与工具链仅靠对话上下文记录，一旦发生压缩或交接即丢失追踪。
+- 处置：`v1.2` 新增 `tools/remote_clean_check.py`（借用前 `snapshot` 落基线、结束前 `check` 做只读 diff 并输出卸载命令），并在 `references/orca.md`、`roles/master.md` R4.12 与 `roles/conductor.md` C8 明确 worktree 合并即删与结束前零残留核验。
+
+### F-022 Master 将项目 Spec 文件误写入编排仓库 `specs/`
+
+- 预期：编排仓库只保存通用规则与工具，项目运行期产物不进入编排仓库。
+- 观察：某次 Master 把实现与 Review Spec 直接写进 `ceo-orchestration/specs/`，污染了编排仓库工作区。
+- 处置：`v1.2` 删除 `specs/`，在 `roles/master.md` R3.3 明确 Spec 文件必须落在 `~/.local/state/` 等运行目录、不得写入编排仓库，并在 `audit/lint.py` 增加 `specs/` 目录拦截。
+
 ## 待验证
 
 还没有数据的问题。有了数据就写成一条发现，并从这里删掉。
