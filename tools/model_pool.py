@@ -2,12 +2,16 @@
 """Read-only check of available model plans against live Orca CLI & account quotas.
 
 Usage:
-  model_pool.py [--config models.json] [--json]
+  model_pool.py [--config models.json | --standalone] [--json]
   model_pool.py --profile <pro|lite> --role <role> [--repo <public|private>] [--json]
 
 Reads plan purposes/policies from models.json and probes live machine state via
 `orca agent installed --json` and `orca account list --json`. Exits 1 when a
 filtered query has zero available candidates.
+
+When agent-fleet is present ($AGENT_FLEET_DIR or ~/codes/agent-fleet), this
+script delegates to its tools/probe.py and forwards the query flags. Pass
+--config or --standalone to force the local models.json path.
 """
 import argparse
 import json
@@ -20,8 +24,10 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = REPO / "models.json"
 DEFAULT_THRESHOLD = 95
+FLEET_REL = Path("tools") / "probe.py"
 
 ACCOUNT_KEY_MAP = {
+    "antigravity": "antigravity",
     "claude": "claude",
     "codex": "codex",
     "cursor": "cursor",
@@ -48,6 +54,33 @@ def resolve_orca():
     if orca_bin and orca_bin != "/usr/bin/orca":
         return orca_bin
     return None
+
+
+def find_fleet_probe():
+    """Return agent-fleet tools/probe.py if installed, else None."""
+    raw = os.environ.get("AGENT_FLEET_DIR")
+    base = Path(raw).expanduser() if raw else Path.home() / "codes" / "agent-fleet"
+    probe_py = base / FLEET_REL
+    return probe_py if probe_py.is_file() else None
+
+
+def delegate_to_probe(probe_py, args):
+    """Run agent-fleet probe with forwarded flags; return its exit code."""
+    cmd = [sys.executable, str(probe_py)]
+    if args.profile:
+        cmd += ["--profile", args.profile]
+    if args.role:
+        cmd += ["--role", args.role]
+    elif not args.profile:
+        cmd.append("--all")
+    cmd += ["--repo", args.repo]
+    if args.threshold is not None:
+        cmd += ["--threshold", str(args.threshold)]
+    if args.as_json:
+        cmd.append("--json")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    return subprocess.run(cmd, check=False).returncode
 
 
 def run_orca_json(orca_cmd, *args):
@@ -180,17 +213,23 @@ def resolve_candidates(cfg, plan_states, profile_name, role_name, repo_vis):
     return candidates, skipped
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--config", default=str(DEFAULT_CONFIG))
+    ap.add_argument("--config", help="models.json path (forces standalone; default: repo models.json)")
+    ap.add_argument("--standalone", action="store_true", help="use local models.json even if agent-fleet is installed")
     ap.add_argument("--profile", help="profile name from models.json (e.g. pro, lite)")
     ap.add_argument("--role", help="routing role name (e.g. Master, 编码、测试、脚本)")
     ap.add_argument("--repo", choices=("public", "private"), default="public")
-    ap.add_argument("--threshold", type=int, default=DEFAULT_THRESHOLD)
+    ap.add_argument("--threshold", type=int, default=None)
     ap.add_argument("--json", action="store_true", dest="as_json")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
-    cfg_path = Path(args.config)
+    if not args.config and not args.standalone:
+        probe_py = find_fleet_probe()
+        if probe_py:
+            return delegate_to_probe(probe_py, args)
+
+    cfg_path = Path(args.config) if args.config else DEFAULT_CONFIG
     if not cfg_path.is_file():
         sys.exit(f"config not found: {cfg_path}")
     cfg = json.loads(cfg_path.read_text())
@@ -202,7 +241,8 @@ def main():
     acct_res = (acct_data or {}).get("result") or {}
     accounts_map = acct_res.get("rateLimits") if isinstance(acct_res.get("rateLimits"), dict) else {}
 
-    plan_states = evaluate_plans(cfg, installed, accounts_map, args.threshold)
+    threshold = args.threshold if args.threshold is not None else DEFAULT_THRESHOLD
+    plan_states = evaluate_plans(cfg, installed, accounts_map, threshold)
     probe_warnings = [e for e in (inst_err, acct_err) if e]
 
     if args.role:
@@ -229,7 +269,7 @@ def main():
                 print(f"  skip: {s['entry']} ({s['reason']})")
             for w in probe_warnings:
                 print(f"  warn: {w}")
-        sys.exit(0 if candidates else 1)
+        return 0 if candidates else 1
 
     payload = {
         "installed_agents": sorted(installed) if installed is not None else None,
@@ -250,7 +290,8 @@ def main():
                 print(f"      purpose: {p['purpose']}")
         for w in probe_warnings:
             print(f"  warn: {w}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
