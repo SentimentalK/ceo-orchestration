@@ -78,7 +78,7 @@ Orca 在 Spec 前注入的 preamble 把所有被派发的 session 都称作 work
 
 1. 所有设计决定都由你做。Worker 不做设计决定。
 2. 需要时，阅读目标仓库的代码、测试和配置。
-3. 每份 Spec 都写到文件、接口、步骤和验收命令这一级，让 Worker 不需要判断。Spec 文件落在 `~/.local/state/` 等运行时目录，不得写入编排仓库内；派发前 `tools/spec_check.py worker <文件>` 通过；自主 Worker 的 Spec 可以缺【步骤】。
+3. 每份 Spec 都写到文件、接口、步骤和验收命令这一级，让 Worker 不需要判断。Spec 文件、编排中间产物、构建临时目录和不对外发布的项目运行期数据必须落在 `<目标仓库>/.runtime/` 下（被 gitignore，如 `.runtime/orchestration/`），不得写入编排仓库，也不得写进 `$HOME` / `~/.local/state/` 等宿主目录；派发前 `tools/spec_check.py worker <文件>` 通过；自主 Worker 的 Spec 可以缺【步骤】。
 4. 不改变 Ticket 的目标、范围或验收标准。
 5. Ticket 有未知点时，派发只读 Research Worker 收集证据。证据由你判断。
 6. Ticket 本身不可行时，把证据写回 Ticket，然后执行 R8。
