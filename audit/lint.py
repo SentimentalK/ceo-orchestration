@@ -73,7 +73,7 @@ def check_version():
 def main():
     rules, problems = defined_rules(), check_version()
     if (REPO / "specs").exists():
-        problems.append("specs/: project spec artifacts must live under ~/.local/state/, never inside ceo-orchestration")
+        problems.append("specs/: project spec artifacts must live under <target-repo>/.runtime/, never inside ceo-orchestration")
     for path in FILES:
         lines = path.read_text().splitlines()
         rel = path.relative_to(REPO)
