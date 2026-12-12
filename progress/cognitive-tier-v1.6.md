@@ -9,7 +9,7 @@
 | Area | Change |
 | --- | --- |
 | `VERSION` | `v1.5` → `v1.6` |
-| `roles/conductor.md` | C1.11 (bare-goal Conductor is brain), C3.9 (cognitive tier per ticket, orthogonal to visibility; hands Spec one level tighter), C3.10 (Brain→Hands two-stage handoff), C4.3 (`model_pool.py --cognitive-tier/--task-nature`, no default `--profile pro`, brain never downgrades) |
+| `roles/conductor.md` | C1.11 (bare-goal Conductor is brain), C3.9 (cognitive tier per ticket, orthogonal to visibility; hands Spec one level tighter), C3.10 (Brain→Hands two-stage handoff), C4.3 (`model_pool.py --cognitive-tier/--task-nature`, no default `--profile pro`, brain never downgrades), C7.11 (plain-language delivery & objective/screenshot evidence handoff to owner/Chief Of Staff) |
 | `roles/master.md` | 适用范围 2, 额度 2, R3.5 (gathering vs research), R4.4 (tier-aware selection), R4.8 (autonomous 0→1 Worker = brain) |
 | `tools/model_pool.py` | Forward `--cognitive-tier` / `--task-nature` to agent-fleet probe only when set; standalone `models.json` path resolves the same matrix; legacy argv unchanged |
 | `tests/test_model_pool.py` | Passthrough + standalone matrix + fail-closed tests |
@@ -25,6 +25,6 @@
 
 ## Progress
 
-- [x] Rule text, VERSION, findings, AGENTS.md (Conductor).
-- [ ] `tools/model_pool.py` passthrough + tests + `models.example.json` (Hands worker).
+- [x] Rule text, VERSION, findings, AGENTS.md (Conductor, `9157cd8` + C7.11 delivery evidence rule).
+- [x] `tools/model_pool.py` passthrough + tests + `models.example.json` (Hands worker, `1ba583d`).
 - [ ] Independent review recorded; P0/P1 fixed.
