@@ -3,7 +3,9 @@
 
 Usage:
   model_pool.py [--config models.json | --standalone] [--json]
-  model_pool.py --profile <pro|lite> --role <role> [--repo <public|private>] [--json]
+  model_pool.py [--profile <name>] (--role <role> | --task-nature <nature>) [--cognitive-tier <brain|hands>] [--repo <public|private>] [--json]
+
+--cognitive-tier / --task-nature are forwarded to agent-fleet probe only when set.
 
 Reads plan purposes/policies from models.json and probes live machine state via
 `orca agent installed --json` and `orca account list --json`. Exits 1 when a
@@ -71,7 +73,11 @@ def delegate_to_probe(probe_py, args):
         cmd += ["--profile", args.profile]
     if args.role:
         cmd += ["--role", args.role]
-    elif not args.profile:
+    if args.task_nature:
+        cmd += ["--task-nature", args.task_nature]
+    if args.cognitive_tier:
+        cmd += ["--cognitive-tier", args.cognitive_tier]
+    if not (args.role or args.profile or args.task_nature or args.cognitive_tier):
         cmd.append("--all")
     cmd += ["--repo", args.repo]
     if args.threshold is not None:
@@ -213,16 +219,77 @@ def resolve_candidates(cfg, plan_states, profile_name, role_name, repo_vis):
     return candidates, skipped
 
 
+def resolve_routing_context(cfg, profile_name, role_name, task_nature, cognitive_tier, repo_vis):
+    """Return (profile, profile_source, role, tier, tier_source, warnings). Mirrors agent-fleet probe."""
+    warnings = []
+    nature_tier = nature_role = None
+    if task_nature:
+        natures = cfg.get("task_natures") or {}
+        if task_nature not in natures:
+            raise SystemExit(
+                f"unknown task nature: {task_nature} (available: {', '.join(natures) or 'none'})"
+            )
+        nature = natures[task_nature] or {}
+        nature_tier = nature.get("cognitive_tier")
+        nature_role = nature.get("role")
+
+    role = role_name or nature_role
+    if not role:
+        raise SystemExit("--role or --task-nature is required")
+
+    if cognitive_tier:
+        tier, tier_source = cognitive_tier, "explicit"
+        if task_nature and nature_tier and nature_tier != cognitive_tier:
+            warnings.append(
+                f"explicit --cognitive-tier {cognitive_tier} overrides task nature '{task_nature}' ({nature_tier})"
+            )
+    elif nature_tier:
+        tier, tier_source = nature_tier, "task_nature"
+    else:
+        role_tier = (cfg.get("role_cognitive_tier") or {}).get(role)
+        if role_tier:
+            tier, tier_source = role_tier, "role"
+        else:
+            tier, tier_source = None, None
+
+    matrix = (cfg.get("profile_matrix") or {}).get(repo_vis) or {}
+    if profile_name:
+        profile, profile_source = profile_name, "explicit"
+        m = matrix.get(tier)
+        if tier and m and m != profile_name:
+            warnings.append(
+                f"explicit --profile {profile_name} overrides cognitive tier {tier} (matrix -> {m})"
+            )
+    elif tier:
+        m = matrix.get(tier)
+        if not m:
+            raise SystemExit(
+                f"models.json has no profile_matrix entry for repo={repo_vis} tier={tier}; add one or pass --profile"
+            )
+        profile, profile_source = m, "matrix"
+    else:
+        profile, profile_source = None, "legacy"
+
+    return profile, profile_source, role, tier, tier_source, warnings
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", help="models.json path (forces standalone; default: repo models.json)")
     ap.add_argument("--standalone", action="store_true", help="use local models.json even if agent-fleet is installed")
     ap.add_argument("--profile", help="profile name from models.json (e.g. pro, lite)")
     ap.add_argument("--role", help="routing role name (e.g. Master, 编码、测试、脚本)")
+    ap.add_argument("--cognitive-tier", choices=("brain", "hands"), default=None,
+                    help="cognitive tier axis: brain (frontier 0->1) or hands (spec-driven execution)")
+    ap.add_argument("--task-nature", default=None,
+                    help="task nature (e.g. research, design, implement, gathering); implies tier and default role")
     ap.add_argument("--repo", choices=("public", "private"), default="public")
     ap.add_argument("--threshold", type=int, default=None)
     ap.add_argument("--json", action="store_true", dest="as_json")
     args = ap.parse_args(argv)
+
+    if args.cognitive_tier and not (args.role or args.task_nature):
+        sys.exit("--cognitive-tier requires --role or --task-nature")
 
     if not args.config and not args.standalone:
         probe_py = find_fleet_probe()
@@ -245,20 +312,33 @@ def main(argv=None):
     plan_states = evaluate_plans(cfg, installed, accounts_map, threshold)
     probe_warnings = [e for e in (inst_err, acct_err) if e]
 
-    if args.role:
-        candidates, skipped = resolve_candidates(cfg, plan_states, args.profile, args.role, args.repo)
+    if args.role or args.task_nature:
+        profile, profile_source, role, tier, tier_source, warnings = resolve_routing_context(
+            cfg, args.profile, args.role, args.task_nature, args.cognitive_tier, args.repo
+        )
+        candidates, skipped = resolve_candidates(cfg, plan_states, profile, role, args.repo)
         payload = {
-            "profile": args.profile,
-            "role": args.role,
+            "profile": profile,
+            "profile_source": profile_source,
+            "role": role,
+            "cognitive_tier": tier,
+            "cognitive_tier_source": tier_source,
+            "task_nature": args.task_nature,
             "repo": args.repo,
             "candidates": candidates,
             "skipped": skipped,
+            "routing_warnings": warnings,
             "probe_warnings": probe_warnings,
         }
         if args.as_json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
-            print(f"profile={args.profile or 'default'} role={args.role} repo={args.repo}")
+            header = f"profile={profile or 'default'} role={role} repo={args.repo}"
+            if tier is not None:
+                header += f" cognitive_tier={tier}({tier_source})"
+            if args.task_nature:
+                header += f" task_nature={args.task_nature}"
+            print(header)
             if candidates:
                 for i, c in enumerate(candidates, 1):
                     u = f" usage={c['usage']}" if c["usage"] else ""
@@ -267,6 +347,8 @@ def main(argv=None):
                 print("  NO AVAILABLE CANDIDATES")
             for s in skipped:
                 print(f"  skip: {s['entry']} ({s['reason']})")
+            for w in warnings:
+                print(f"  note: {w}")
             for w in probe_warnings:
                 print(f"  warn: {w}")
         return 0 if candidates else 1

@@ -89,7 +89,27 @@
         "看图": ["Claude / claude-sonnet-5-5"],
         "困难实现、高风险 Review": ["Claude / claude-opus-5-5"],
         "独立 Review": ["<便宜订阅名> / <精确模型 ID>", "Claude / claude-sonnet-5-5"],
-        "自主 Worker": ["Claude / claude-sonnet-5-5"]
+        "自主 Worker": ["Claude / claude-sonnet-5-5"],
+        "调研": ["Claude / claude-opus-5-5"],
+        "设计": ["Claude / claude-opus-5-5"],
+        "采集": ["<便宜订阅名> / <精确模型 ID>", "Claude / claude-haiku-5-5"]
+      }
+    },
+    "brain": {
+      "description": "前沿大脑档：0→1 调研、产品/交互/信息架构设计、无现成轮子的架构取舍与只拿到高层目标的 Conductor；只走 pro，不回退 lite",
+      "allowed_tiers": ["pro"],
+      "routing": {
+        "Conductor": ["Claude / <最强的模型 ID>"],
+        "续跑 Conductor": ["Claude / claude-opus-5-5"],
+        "Master": ["Claude / claude-opus-5-5"],
+        "编码、测试、脚本": ["Claude / claude-sonnet-5-5"],
+        "看图": ["Claude / claude-sonnet-5-5"],
+        "困难实现、高风险 Review": ["Claude / claude-opus-5-5"],
+        "独立 Review": ["Claude / claude-opus-5-5"],
+        "自主 Worker": ["Claude / claude-sonnet-5-5"],
+        "调研": ["Claude / claude-opus-5-5"],
+        "设计": ["Claude / claude-opus-5-5"],
+        "采集": ["Claude / claude-sonnet-5-5"]
       }
     },
     "lite": {
@@ -102,9 +122,38 @@
         "编码、测试、脚本": ["<便宜订阅名> / <精确模型 ID>"],
         "困难实现、高风险 Review": ["<便宜订阅名> / <精确模型 ID>"],
         "独立 Review": ["<便宜订阅名> / <精确模型 ID>"],
-        "自主 Worker": ["<便宜订阅名> / <精确模型 ID>"]
+        "自主 Worker": ["<便宜订阅名> / <精确模型 ID>"],
+        "调研": ["<便宜订阅名> / <精确模型 ID>"],
+        "设计": ["<便宜订阅名> / <精确模型 ID>"],
+        "采集": ["<便宜订阅名> / <精确模型 ID>"]
       }
     }
+  },
+  "profile_matrix": {
+    "public": {
+      "brain": "brain",
+      "hands": "lite"
+    },
+    "private": {
+      "brain": "brain",
+      "hands": "pro"
+    }
+  },
+  "task_natures": {
+    "research": {"cognitive_tier": "brain", "role": "调研"},
+    "design": {"cognitive_tier": "brain", "role": "设计"},
+    "architecture": {"cognitive_tier": "brain", "role": "设计"},
+    "frontier-conductor": {"cognitive_tier": "brain", "role": "Conductor"},
+    "implement": {"cognitive_tier": "hands", "role": "编码、测试、脚本"},
+    "debug": {"cognitive_tier": "hands", "role": "编码、测试、脚本"},
+    "packaging": {"cognitive_tier": "hands", "role": "编码、测试、脚本"},
+    "gathering": {"cognitive_tier": "hands", "role": "采集"},
+    "review": {"cognitive_tier": "hands", "role": "独立 Review"},
+    "execution-conductor": {"cognitive_tier": "hands", "role": "Conductor"}
+  },
+  "role_cognitive_tier": {
+    "调研": "brain",
+    "设计": "brain"
   },
   "routing": {
     "Conductor": ["Claude / <最强的模型 ID>"],
