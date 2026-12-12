@@ -27,4 +27,4 @@
 
 - [x] Rule text, VERSION, findings, AGENTS.md (Conductor, `9157cd8` + C7.11 delivery evidence rule).
 - [x] `tools/model_pool.py` passthrough + tests + `models.example.json` (Hands worker, `1ba583d`).
-- [ ] Independent review recorded; P0/P1 fixed.
+- [x] Independent review recorded (`progress/reviews/2026-12-12-cognitive-tier-v1.6-review.md`, `APPROVE`, 0 P0/P1; P1/P2 fixes in `ddbeb07`).
