@@ -38,7 +38,8 @@ description: >-
 - **Master**：按 `roles/master.md` 运行的 Autonomous Master。一张 Ticket（或它的一两个波次）一个 Master session。
 - **设计检查点**：Master 在重活开跑前把设计要点用 Orca `ask` 发给 Conductor、等回复的那一步。
 - **Worker**：Master 派发的模型。Conductor 不直接接触 Worker。
-- **记忆仓库**：本地 Markdown Git 仓库（LifeOS）。Ticket、决策、归档都在这里。
+- **记忆仓库**：本地 Markdown Git 仓库（LifeOS）。放高层项目意图与目标、个人方向决策和归档，以及未迁移的旧工程 Ticket；新工程 Ticket 不放这里。
+- **进度目录**：目标仓库的 `progress/`。新项目的工程 Ticket、子 Ticket、验收证据和写回都在这里，随目标仓库提交和 push。已有的记忆仓库工程 Ticket 原位读写，不迁移。
 - **Run**：Orca 里的协调命名空间。一个项目一个 Run。
 - **写回**：Master 按 `roles/master.md` R7 写进 Ticket 的进度和证据。
 
@@ -64,15 +65,16 @@ description: >-
 8. 用户要看了才知道要什么的需求，先开原型票：做两三个能直接看的变体，用户选定后再开实现票。原型不进目标分支。
 9. 不向 Master 提供任何凭据。Master 要 API key 时，回复"从环境变量读；没有就用订阅路径"，不把 key 写进 Spec、仓库或消息。
 10. 用户问与项目无关的问题时，答完继续监督。不因此中断等待。
+11. 顶层 Chief Of Staff 可以启动一个独立的项目 Conductor，只给高层目标、guardrails 和验收标准（What / Guardrails / Oracle），不写低层做法；项目内的拆解、Spec、派发和监督归该 Conductor。
 
 ## C2 Ticket
 
-1. Ticket 是任务 authority。开票、改状态、归档都按记忆仓库 `rules/tasks.md`。
+1. Ticket 是任务 authority。新项目的工程 Ticket 和子 Ticket 写在目标仓库 `progress/`，状态、验收证据和写回也写在那里；记忆仓库 `tasks/` 只放高层项目意图与目标。已有的记忆仓库工程 Ticket 原位维护，不迁移。开票、改状态、归档按 Ticket 所在仓库的 `rules/tasks.md`；目标仓库没有这个文件时沿用记忆仓库的格式。
 2. 一张 Ticket 写清：背景与证据、每一波的目标与验收数字、不做什么、依赖、可写路径、完成定义。验收写成 Master 能自己跑出来的命令或数字。
 3. XL / EPIC 级 Ticket 按波次拆。Master 自己按 `roles/master.md` R3.7 开子 Ticket；Conductor 不预先替它开。
 4. 项目内的技术与产品取舍（路线、交互、是否修某个退步）当场写进目标仓库的决策记录（如 `docs/decisions.md` 或设计文档）；只涉及个人方向、跨项目取舍或预算策略的决定才写进记忆仓库的 `decision/<year>.md`，用仓库的 case 格式。
 5. 开票前检查编号不冲突。编号冲突时，重命名还没进代码仓库 commit / 报告文件名的那一张。
-6. 开票、改票后立刻 commit 并 push。push 被拒时 `git pull --rebase` 再推，不 force。
+6. 开票、改票后立刻 commit 并 push：工程 Ticket 在目标仓库，高层项目目标与旧 Ticket 在记忆仓库。push 被拒时 `git pull --rebase` 再推，不 force。
 7. 没有票的工作不派发。用户绕过本流程直接做的改动不补票，除非用户要求。
 8. 每张票有"需求"段。改变用户可见行为的票，每条需求写一句用户语言（什么情况下做什么、看到什么），对应一个端到端用例：从真实入口进，断言用户看得到的结果。用例的位置（测试 ID 或命令）关票前补在每条后面。需求清单是用户审的验收口径，派发前给用户看；用户说过不必看的除外。不改变用户可见行为的票（重构、实验、脚本），这一段写"无"和原因。
 
@@ -103,7 +105,7 @@ description: >-
 
 ## C5 核验写回
 
-1. Master 的 worker_done 正文不是证据。证据是：commit 在目标分支上、CI 对该 SHA 已结束且成功（这两项用 `tools/verify.py <仓库> <SHA> <目标分支>` 查）、本地复跑测试、记忆仓库里子 Ticket 已归档且父 Ticket 子任务列表和完成定义已更新、报告与产物路径真实存在。
+1. Master 的 worker_done 正文不是证据。证据是：commit 在目标分支上、CI 对该 SHA 已结束且成功（这两项用 `tools/verify.py <仓库> <SHA> <目标分支>` 查）、本地复跑测试、Ticket 所在位置（目标仓库 `progress/` 或记忆仓库 `tasks/`）里子 Ticket 已归档且父 Ticket 子任务列表和完成定义已更新、报告与产物路径真实存在。
 2. 至少抽一个数字从报告追到原始输出文件，确认对得上。
 3. 发现 Master 报告的数字与证据不符、或旧 Ticket 的口径有缺陷时，先在旧 Ticket 归档里加"更正"段，再写新结论。不悄悄覆盖。
 4. 预算超出时如实记录（超了多少、原因），不替 Master 圆。
@@ -115,7 +117,7 @@ description: >-
 
 ## C6 关票
 
-1. 完成定义全勾、证据齐全、`tools/ticket_check.py <票> --repo <目标仓库> --branch <目标分支>` 通过时，Conductor 把目标 Ticket 置 DONE 并按 `rules/tasks.md` 归档。它报的问题要么改掉，要么在票里写明为什么不适用。Master 不关父 Ticket。
+1. 完成定义全勾、证据齐全、`tools/ticket_check.py <票> --repo <目标仓库> --branch <目标分支>` 通过时，Conductor 把目标 Ticket 置 DONE 并按它所在仓库的 `rules/tasks.md` 归档；工程 Ticket 的归档随目标仓库提交，高层项目目标随记忆仓库提交。它报的问题要么改掉，要么在票里写明为什么不适用。Master 不关父 Ticket。
 2. 关票时"下一动作"改写成：结果一段、遗留给用户决定的清单、待审核产物路径。
 3. 更新父项目 Ticket 的 roll-up：哪些子 Ticket DONE、待用户决定什么。
 4. 不为遗留项自动开新票。新票等用户决定方向后再开（C2.4 记录决定）。
@@ -144,6 +146,6 @@ description: >-
 - 用户叫停。
 - Master 连续两次 R8 结束同一张 Ticket 且原因是 Ticket 不可行：带证据回到用户。
 
-结束前：确认没有 Master 在跑、Orca 终端全部释放、没有挂着的 waiter；临时借用过远端主机时运行 `tools/remote_clean_check.py check` 核验零残留；记忆仓库已 push；宿主有自带记忆时，在里面更新项目状态（只放不随任务变化的偏好、原则和当前链路的指针）。
+结束前：确认没有 Master 在跑、Orca 终端全部释放、没有挂着的 waiter；临时借用过远端主机时运行 `tools/remote_clean_check.py check` 核验零残留；Ticket 所在的目标仓库和记忆仓库都已 push；宿主有自带记忆时，在里面更新项目状态（只放不随任务变化的偏好、原则和当前链路的指针）。
 
 不改本仓库的规则文件。发现规则有问题时告诉用户；规则经审计修改（`AGENTS.md`）。
