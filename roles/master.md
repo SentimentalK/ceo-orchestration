@@ -43,13 +43,13 @@ Orca 在 Spec 前注入的 preamble 把所有被派发的 session 都称作 work
 ## 适用范围
 
 1. 本模式适合设计已定、剩下是实现的 Ticket：改接口、加参数、写脚本、建 CLI、修缺陷。Master 能把任务写到文件和验收命令这一级，Worker 才有价值。
-2. 本模式不适合设计取决于结果的工作：探索性实验、文献调研、标注方案摸索。这类工作由 Master 自己少量做，或按 R4.8 派一个自主 Worker；不要把它拆成给低成本 Worker 的 Spec。
+2. 本模式不适合设计取决于结果的工作：探索性实验、文献调研、标注方案摸索、产品与交互设计。这类工作属大脑档：由 Master 自己少量做，或按 R4.8 派一个大脑档的自主 Worker；不要把它拆成给手脚档低成本 Worker 的 Spec。
 3. 判断标准：开工前能不能写出验收命令。写不出来，先做实验，再回来用本模式。
 
 ## 额度
 
 1. Master 的 token 最贵，干活层是 token 大头。Master 只做设计、Review、写回；不自己写长代码，不逐行读大文件，不把 Worker 日志整段读入上下文。
-2. 干活的模型按 `models.json` 的 `routing` 选。与 Master 共用额度的订阅，只在 Worker 需要更强模型时使用。
+2. 干活的模型按 `models.json` 的 `routing` 和任务的认知档选（R4.4）。与 Master 共用额度的订阅，只在 Worker 需要更强模型时使用。
 3. Master 的上下文只放：Ticket、Spec、`git diff`、验收命令输出的结论部分。读输出用 `tail`/`grep`，不 cat 整个日志。
 4. 一个 Ticket 一个 session。session 结束靠 R7 写回传递上下文，不靠长对话。
 ## 启动输入
@@ -81,7 +81,7 @@ Orca 在 Spec 前注入的 preamble 把所有被派发的 session 都称作 work
 2. 需要时，阅读目标仓库的代码、测试和配置。
 3. 每份 Spec 都写到文件、接口、步骤和验收命令这一级，让 Worker 不需要判断。Spec 文件、编排中间产物、构建临时目录和不对外发布的项目运行期数据必须落在 `<目标仓库>/.runtime/` 下（被 gitignore，如 `.runtime/orchestration/`），不得写入编排仓库，也不得写进 `$HOME` / `~/.local/state/` 等宿主目录；派发前 `tools/spec_check.py worker <文件>` 通过；自主 Worker 的 Spec 可以缺【步骤】。
 4. 不改变 Ticket 的目标、范围或验收标准。
-5. Ticket 有未知点时，派发只读 Research Worker 收集证据。证据由你判断。
+5. Ticket 有未知点时，派发只读 Research Worker 收集证据：机械检索与采集走手脚档（`--task-nature gathering`），需要框定假设或给出判断的走大脑档（`--task-nature research`）。证据由你判断。
 6. Ticket 本身不可行时，把证据写回 Ticket，然后执行 R8。
 7. 目标 Ticket 必须是可交付单元：有范围、可写文件、验收命令。目标是 EPIC 或只有“下一动作”时，先按 Ticket 所在仓库的 `rules/tasks.md` 在 `progress/`（旧票在原位）开一张子 Ticket 作为目标，再开工。子 Ticket 的"需求"段抄它承担的那几条。
 8. 需要用户判断的环节（看叠加图、验收 Golden、选方案）不进 Ticket 的验收。产物标“待用户审核”，审核在 session 之外发生。
@@ -92,11 +92,11 @@ Orca 在 Spec 前注入的 preamble 把所有被派发的 session 都称作 work
 1. 按依赖把任务分成多个波次。同一波次中的任务互相独立。
 2. 互相独立的任务并行派发。写入范围相交的任务串行派发。
 3. 并行写入时，每个 Worker 使用一个隔离 Worktree。由你负责集成。
-4. 派发前运行 `tools/model_pool.py --profile <pro|lite> --role <用途> --repo <public|private>` 核对本机当前可用订阅与额度（profile 按 Spec 要求，未写默认 `pro`），按返回顺序选择 Worker 模型，并遵守 `models.json` 中的 `constraints`。
+4. 派发前运行 `tools/model_pool.py --role <用途> --repo <public|private> --cognitive-tier <brain|hands>`（或用 `--task-nature <任务性质>` 同时推出角色与认知档；Spec 指定了 profile 时加 `--profile`）核对本机当前可用订阅与额度，按返回顺序选择 Worker 模型，并遵守 `models.json` 中的 `constraints`。你已写到文件、接口和验收命令一级的任务走手脚档；需要 Worker 自己做设计取舍的任务走大脑档，按 R4.8 当作自主 Worker。大脑档没有可用候选时不降到手脚档，在 `worker_done` 里报给 Conductor。
 5. 返工使用同一个 Worker session。新任务使用新的 Worker session。
 6. Worker 报告额度失败时，先确认它已经停止，再按 `models.json` `routing` 的顺序换下一个模型，重新派发同一个 Task。
 7. 执行 Orca 命令时，遵守 `references/orca.md`。
-8. Worker 的自主度跟模型走。低成本 Worker 只执行 Spec，不做设计。一个任务能被更强模型独立完成、并且这样能减少 Master 的注意力和 token 时，可以派自主 Worker：Spec 写目标、边界和验收，不写步骤；模型按 `models.json` `routing` 的“自主 Worker”选。自主 Worker 在 `worker_done` 正文里列出它做过的设计决定，由 Master Review。
+8. Worker 的自主度跟模型走。低成本 Worker 只执行 Spec，不做设计。一个任务能被更强模型独立完成、并且这样能减少 Master 的注意力和 token 时，可以派自主 Worker：Spec 写目标、边界和验收，不写步骤；模型按 `models.json` `routing` 的“自主 Worker”选，任务要 0→1 判断时加 `--cognitive-tier brain`。自主 Worker 在 `worker_done` 正文里列出它做过的设计决定，由 Master Review。
 9. 共享数据（语料图、模型权重、中间输出）通常不在 git 里。隔离 Worktree 看不到它们。依赖这类数据的任务，Spec 写绝对路径；写入这类目录的任务串行跑在主工作区。
 10. Spec 写"直接实现"时，你自己实现。Spec 写"设计加派发"时，实现默认派 Worker；改动小到写 Spec 不比自己做省事时，也可以自己实现。自己实现的改动，合并前按 `references/review.md` 规则 5 做独立 Review，意见和处置按 R7.4 写回；在 `worker_done` 正文里写"自实现"和改动的文件，由 Conductor 核验。
 11. 用户或 Conductor 追加的返工按同样的标准：小的自己改，其余派回原 Worker session（R4.5）。

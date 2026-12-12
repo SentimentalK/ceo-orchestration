@@ -3,7 +3,9 @@
 
 Usage:
   model_pool.py [--config models.json | --standalone] [--json]
-  model_pool.py --profile <pro|lite> --role <role> [--repo <public|private>] [--json]
+  model_pool.py [--profile <name>] (--role <role> | --task-nature <nature>) [--cognitive-tier <brain|hands>] [--repo <public|private>] [--json]
+
+--cognitive-tier / --task-nature are forwarded to agent-fleet probe only when set.
 
 Reads plan purposes/policies from models.json and probes live machine state via
 `orca agent installed --json` and `orca account list --json`. Exits 1 when a
@@ -71,7 +73,11 @@ def delegate_to_probe(probe_py, args):
         cmd += ["--profile", args.profile]
     if args.role:
         cmd += ["--role", args.role]
-    elif not args.profile:
+    if args.task_nature:
+        cmd += ["--task-nature", args.task_nature]
+    if args.cognitive_tier:
+        cmd += ["--cognitive-tier", args.cognitive_tier]
+    if not (args.role or args.profile or args.task_nature or args.cognitive_tier):
         cmd.append("--all")
     cmd += ["--repo", args.repo]
     if args.threshold is not None:
@@ -162,11 +168,21 @@ def format_dispatch_args(agent, model_id, effort, agents_cfg):
     return f"--agent {agent} --model {model_id} --effort {effort}"
 
 
+def resolve_role_name(cfg, routing, role_name):
+    if role_name in routing:
+        return role_name
+    aliases = cfg.get("role_aliases") or {}
+    canonical = aliases.get(role_name.lower())
+    if canonical and canonical in routing:
+        return canonical
+    raise ValueError(f"unknown role: {role_name} (available: {', '.join(routing)})")
+
+
 def resolve_candidates(cfg, plan_states, profile_name, role_name, repo_vis):
     profiles = cfg.get("profiles") or {}
     if profile_name:
         if profile_name not in profiles:
-            raise SystemExit(f"unknown profile: {profile_name} (available: {', '.join(profiles) or 'none'})")
+            raise ValueError(f"unknown profile: {profile_name} (available: {', '.join(profiles) or 'none'})")
         prof = profiles[profile_name]
         allowed_tiers = set(prof.get("allowed_tiers") or [])
         routing = prof.get("routing") or cfg.get("routing") or {}
@@ -174,13 +190,12 @@ def resolve_candidates(cfg, plan_states, profile_name, role_name, repo_vis):
         allowed_tiers = set()
         routing = cfg.get("routing") or {}
 
-    if role_name not in routing:
-        raise SystemExit(f"unknown role: {role_name} (available: {', '.join(routing)})")
+    canonical_role = resolve_role_name(cfg, routing, role_name)
 
     default_effort = cfg.get("default_effort", "high")
     agents_cfg = cfg.get("agents") or {}
     candidates, skipped = [], []
-    for entry in routing[role_name]:
+    for entry in routing[canonical_role]:
         parts = [p.strip() for p in entry.split("/", 1)]
         if len(parts) != 2:
             skipped.append({"entry": entry, "reason": "invalid format (expected 'Plan / model_id')"})
@@ -193,8 +208,8 @@ def resolve_candidates(cfg, plan_states, profile_name, role_name, repo_vis):
         if allowed_tiers and pstate["tier"] not in allowed_tiers:
             skipped.append({"entry": entry, "reason": f"tier '{pstate['tier']}' excluded by profile '{profile_name}'"})
             continue
-        if repo_vis == "private" and pstate["allowed_repos"] == "public_only":
-            skipped.append({"entry": entry, "reason": "public_only plan disallowed for private repo"})
+        if repo_vis == "private" and pstate["allowed_repos"] != "all":
+            skipped.append({"entry": entry, "reason": f"{pstate['allowed_repos']} plan disallowed for private repo"})
             continue
         if not pstate["available"]:
             skipped.append({"entry": entry, "reason": "; ".join(pstate["reasons"])})
@@ -210,7 +225,63 @@ def resolve_candidates(cfg, plan_states, profile_name, role_name, repo_vis):
             "usage": pstate["usage"],
             "args": format_dispatch_args(pstate["agent"], model_id, effort, agents_cfg),
         })
-    return candidates, skipped
+    return candidates, skipped, canonical_role
+
+
+def resolve_routing_context(cfg, profile_name, role_name, task_nature, cognitive_tier, repo_vis):
+    """Return (profile, profile_source, role, tier, tier_source, warnings). Mirrors agent-fleet probe."""
+    warnings = []
+    nature_tier = nature_role = None
+    if task_nature:
+        natures = cfg.get("task_natures") or {}
+        if task_nature not in natures:
+            raise ValueError(
+                f"unknown task nature: {task_nature} (available: {', '.join(natures) or 'none'})"
+            )
+        nature = natures[task_nature] or {}
+        nature_tier = nature.get("cognitive_tier")
+        nature_role = nature.get("role")
+
+    role = role_name or nature_role
+    if not role:
+        raise ValueError("--role or --task-nature is required")
+
+    if cognitive_tier:
+        tier, tier_source = cognitive_tier, "explicit"
+        if task_nature and nature_tier and nature_tier != cognitive_tier:
+            warnings.append(
+                f"explicit --cognitive-tier {cognitive_tier} overrides task nature '{task_nature}' ({nature_tier})"
+            )
+    elif nature_tier:
+        tier, tier_source = nature_tier, "task_nature"
+    else:
+        aliases = cfg.get("role_aliases") or {}
+        canonical = aliases.get(role.lower(), role)
+        role_tier = (cfg.get("role_cognitive_tier") or {}).get(canonical)
+        if role_tier:
+            tier, tier_source = role_tier, "role"
+        else:
+            tier, tier_source = None, None
+
+    matrix = (cfg.get("profile_matrix") or {}).get(repo_vis) or {}
+    if profile_name:
+        profile, profile_source = profile_name, "explicit"
+        m = matrix.get(tier)
+        if tier and m and m != profile_name:
+            warnings.append(
+                f"explicit --profile {profile_name} overrides cognitive tier {tier} (matrix -> {m})"
+            )
+    elif tier:
+        m = matrix.get(tier)
+        if not m:
+            raise ValueError(
+                f"models.json has no profile_matrix entry for repo={repo_vis} tier={tier}; add one or pass --profile"
+            )
+        profile, profile_source = m, "matrix"
+    else:
+        profile, profile_source = None, "legacy"
+
+    return profile, profile_source, role, tier, tier_source, warnings
 
 
 def main(argv=None):
@@ -219,10 +290,18 @@ def main(argv=None):
     ap.add_argument("--standalone", action="store_true", help="use local models.json even if agent-fleet is installed")
     ap.add_argument("--profile", help="profile name from models.json (e.g. pro, lite)")
     ap.add_argument("--role", help="routing role name (e.g. Master, 编码、测试、脚本)")
+    ap.add_argument("--cognitive-tier", choices=("brain", "hands"), default=None,
+                    help="cognitive tier axis: brain (frontier 0->1) or hands (spec-driven execution)")
+    ap.add_argument("--task-nature", default=None,
+                    help="task nature (e.g. research, design, implement, gathering); implies tier and default role")
     ap.add_argument("--repo", choices=("public", "private"), default="public")
     ap.add_argument("--threshold", type=int, default=None)
     ap.add_argument("--json", action="store_true", dest="as_json")
     args = ap.parse_args(argv)
+
+    if args.cognitive_tier and not (args.role or args.task_nature):
+        print("--cognitive-tier requires --role or --task-nature", file=sys.stderr)
+        return 2
 
     if not args.config and not args.standalone:
         probe_py = find_fleet_probe()
@@ -231,7 +310,8 @@ def main(argv=None):
 
     cfg_path = Path(args.config) if args.config else DEFAULT_CONFIG
     if not cfg_path.is_file():
-        sys.exit(f"config not found: {cfg_path}")
+        print(f"config not found: {cfg_path}", file=sys.stderr)
+        return 2
     cfg = json.loads(cfg_path.read_text())
 
     orca = resolve_orca()
@@ -245,20 +325,37 @@ def main(argv=None):
     plan_states = evaluate_plans(cfg, installed, accounts_map, threshold)
     probe_warnings = [e for e in (inst_err, acct_err) if e]
 
-    if args.role:
-        candidates, skipped = resolve_candidates(cfg, plan_states, args.profile, args.role, args.repo)
+    if args.role or args.task_nature:
+        try:
+            profile, profile_source, role, tier, tier_source, warnings = resolve_routing_context(
+                cfg, args.profile, args.role, args.task_nature, args.cognitive_tier, args.repo
+            )
+            candidates, skipped, canonical_role = resolve_candidates(cfg, plan_states, profile, role, args.repo)
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            return 2
         payload = {
-            "profile": args.profile,
-            "role": args.role,
+            "profile": profile,
+            "profile_source": profile_source,
+            "role": canonical_role,
+            "cognitive_tier": tier,
+            "cognitive_tier_source": tier_source,
+            "task_nature": args.task_nature,
             "repo": args.repo,
             "candidates": candidates,
             "skipped": skipped,
+            "routing_warnings": warnings,
             "probe_warnings": probe_warnings,
         }
         if args.as_json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
-            print(f"profile={args.profile or 'default'} role={args.role} repo={args.repo}")
+            header = f"profile={profile or 'default'} role={canonical_role} repo={args.repo}"
+            if tier is not None:
+                header += f" cognitive_tier={tier}({tier_source})"
+            if args.task_nature:
+                header += f" task_nature={args.task_nature}"
+            print(header)
             if candidates:
                 for i, c in enumerate(candidates, 1):
                     u = f" usage={c['usage']}" if c["usage"] else ""
@@ -267,6 +364,8 @@ def main(argv=None):
                 print("  NO AVAILABLE CANDIDATES")
             for s in skipped:
                 print(f"  skip: {s['entry']} ({s['reason']})")
+            for w in warnings:
+                print(f"  note: {w}")
             for w in probe_warnings:
                 print(f"  warn: {w}")
         return 0 if candidates else 1

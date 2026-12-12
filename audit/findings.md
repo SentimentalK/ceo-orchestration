@@ -189,6 +189,17 @@
 - 观察：新项目的工程 Ticket、子 Ticket、验收证据和写回混在 LifeOS `tasks/` 里，与高层意图争同一目录，也不随交付代码的 SHA 一起审计；工程记录与目标仓库同生命周期，应随代码提交。
 - 处置：`v1.5` 把新项目的工程 Ticket 及写回放到 `<目标仓库>/progress/`，记忆仓库 `tasks/` 只放高层项目意图与目标；已有的记忆仓库工程 Ticket 原位兼容，不迁移。`roles/conductor.md` C1.11 记顶层 Chief Of Staff 以高层目标启动项目 Conductor，C2/C5/C6/C8 与 `roles/master.md` R2/R3/R7 同步存放位置。
 
+## 2026-12-12 观察：认知档与仓库可见性正交（规则文本核对）
+
+配置：规则版本 `v1.5`；agent-fleet `tools/probe.py` 只有可见性一个轴；未做真实派发对照。
+
+### F-025 选型只看仓库可见性，0→1 的大脑工作被派给低成本执行模型
+
+- 预期：`--repo public` 默认低成本档、`--repo private` 默认 pro 档，就能同时管住隐私与花费。
+- 观察：可见性只回答"哪些订阅有资格碰这个仓库"，不回答"这件事需要哪类脑子"。公开仓库上的开放调研、产品 / 信息架构设计、无现成轮子的架构取舍和只拿到高层目标的 Conductor 被默认路由到低成本执行模型，产出需要前沿模型返工；反过来，私有仓库里照冻结蓝图的大批量执行全都占用 pro 额度。低成本模型擅长有明确验收命令的大 token 执行（照蓝图写码与测试、对着失败信号排障、打包与 CI、机械采集、常规 Review），成本约为前沿模型的 1/10–1/20。
+- 证据：无独立报告；规则文本、agent-fleet 路由策略与派发记录核对。
+- 处置：`v1.6` 引入与可见性正交的第二个轴"认知档"（`brain` / `hands`，判据：开工前能否写出验收命令）。agent-fleet `tools/probe.py` 新增 `--cognitive-tier`、`--task-nature` 与 `profile_matrix`（public×hands→lite、private×hands→pro、任意×brain→brain；brain 不回退低成本档、无候选即失败；不传新 flag 时行为不变），`tools/model_pool.py` 透传这两个 flag 并在本地 `models.json` 回退路径上按同一矩阵解析。`roles/conductor.md` C1.11 / C3.9 / C3.10 / C4.3 与 `roles/master.md` 适用范围 2、额度 2、R3.5、R4.4、R4.8 写入认知档选型与 Brain→Hands 两段交接；不再默认 `--profile pro`。
+
 ## 待验证
 
 还没有数据的问题。有了数据就写成一条发现，并从这里删掉。
@@ -196,3 +207,4 @@
 - 现有规则里哪些在起作用。办法：用只含不变量的极简版规则跑几张票，审计后对比。
 - Master 这一层在中小票（<300 行）上让结果好了多少，以及“直接实现 + 独立 Review”相对“Master + 单 Worker”的成本收益对比。
 - `v1.1`（`ticket_check.py` 修复、`model_pool.py` 订阅感知、项目决策归仓、全走 Orca、版本分桶）在真实派发里的效果。
+- `v1.6` 两段交接（大脑蓝图 → 手脚执行）相对"全程前沿模型"和"全程低成本模型"的返工率与花费对比。

@@ -65,7 +65,7 @@ description: >-
 8. 用户要看了才知道要什么的需求，先开原型票：做两三个能直接看的变体，用户选定后再开实现票。原型不进目标分支。
 9. 不向 Master 提供任何凭据。Master 要 API key 时，回复"从环境变量读；没有就用订阅路径"，不把 key 写进 Spec、仓库或消息。
 10. 用户问与项目无关的问题时，答完继续监督。不因此中断等待。
-11. 顶层 Chief Of Staff 可以启动一个独立的项目 Conductor，只给高层目标、guardrails 和验收标准（What / Guardrails / Oracle），不写低层做法；项目内的拆解、Spec、派发和监督归该 Conductor。
+11. 顶层 Chief Of Staff 可以启动一个独立的项目 Conductor，只给高层目标、guardrails 和验收标准（What / Guardrails / Oracle），不写低层做法；项目内的拆解、Spec、派发和监督归该 Conductor。只拿到高层目标的 Conductor 本身属大脑档（C3.9）；拿到已冻结蓝图、只负责按蓝图执行的 Conductor 可以是手脚档。
 
 ## C2 Ticket
 
@@ -88,12 +88,16 @@ description: >-
 6. 不在 Spec 里替 Master 选技术路线。可以列候选和判据，要求 Master 先做时间盒调研再选并写清理由。
 7. 规模 L 及以上、或有花费预算的波次，Spec 要求设计检查点：Master 开完子 Ticket、写完设计段后，用 `ask` 把设计要点（路线与理由、验收口径、预算）发给 Conductor，收到回复再开工。Conductor 审后回复"同意"或"打回 + 要改的点"；看不出问题也要写出最可能出错的一处和怎么发现它。S / M 规模、纯复验的波次免检查点。
 8. 每张票在 Spec 的范围段写明形态。直接实现：一个 session 自己实现，Conductor 按 C5.8 核验；适合改动小、验收命令能覆盖的票。设计加派发：Master 设计、派 Worker、Review；适合要并行、要设计取舍、或一个 session 的上下文装不下的票。拿不准时用后者。
+9. 每张票（或每一波）在 Spec 的范围段写明认知档。认知档与仓库可见性正交：可见性只管哪些订阅有资格碰这个仓库，认知档管用哪一类模型。判据是开工前能不能写出验收命令。
+   - 大脑档（`brain`）：写不出验收命令的 0→1 工作——开放式调研与假设框定、产品 / 交互 / 信息架构设计、没有现成轮子的架构取舍、只拿到高层目标的 Master。用前沿模型，Spec 只给目标、guardrails 和判据。
+   - 手脚档（`hands`）：蓝图已冻结、能写出验收命令的执行——照蓝图写代码和测试、对着明确的失败信号排障、打包与 CI、机械检索与采集、常规独立 Review。用低成本模型；Spec 要收紧一级：写明冻结蓝图的位置、可写路径、接口与数据契约、逐条验收命令和不做什么。写不到这一级说明还不该进手脚档。
+10. 新项目或探索性的票走两段交接。第一段大脑档产出设计蓝图或调研决策：选定方案与理由、否掉的候选、接口与数据契约、验收命令、不做什么，写进目标仓库 `progress/` 或决策记录；需要用户判断的先交给用户（C1.5）。蓝图经 Conductor 审过并冻结后，第二段才开手脚档的票或波次，按蓝图低成本执行。手脚段发现蓝图不成立时停下，回到第一段改蓝图，不在执行段里边做边改设计。
 
 ## C4 Orca
 
 1. 命令和已知的坑见 `references/orca.md`。
 2. 一个项目一个 Run。`run-create` 时填 `--objective`，带上本目录 `VERSION` 文件的版本号，写明"Conductor run for <项目>（rules=<版本>）：一张 Ticket 一个 Master"。
-3. 启动 Master：`orchestration worker-start --run <run> --spec "<Spec>" --worktree current --json`。派发前运行 `tools/model_pool.py --profile <pro|lite> --role Master --repo <public|private>` 核对本机当前已装 CLI 与可用额度（profile 按用户指定，未指定默认 `pro`），按返回顺序选型，并在 Spec 里写明本票使用的 profile。Spec 写成文件并留着以便复查；派发前 `tools/spec_check.py master <文件>` 通过。
+3. 启动 Master：`orchestration worker-start --run <run> --spec "<Spec>" --worktree current --json`。派发前运行 `tools/model_pool.py --role Master --repo <public|private> --cognitive-tier <brain|hands>` 核对本机当前已装 CLI 与可用额度；认知档按 C3.9 定，工具按可见性 × 认知档推出 profile，也可以用 `--task-nature <任务性质>` 让工具同时推出角色与认知档；用户指定了 profile 时加 `--profile`，它覆盖推断。按返回顺序选型，并在 Spec 里写明本票的认知档与 profile。大脑档没有可用候选时不降到手脚档：等额度恢复，或交给用户决定。Spec 写成文件并留着以便复查；派发前 `tools/spec_check.py master <文件>` 通过。
 4. 依赖 git 外数据（权重、语料、输出目录）的 Master 跑在主工作区，同一时间只有一个 Master，避免共享 git index 冲突。
 5. 等待用后台 `check --run <run> --wait --types "worker_done,escalation,question" --timeout-ms 1500000 --json`。一个 Run 同时只允许一个 waiter；被 `waiter_exists` 拒绝说明旧 waiter 还在，不是故障。
 6. 超时和空结果是检查点。每次超时后重挂 waiter，按 `references/resilience.md` 第 2 条看一遍，向用户一句话汇报进度。
@@ -137,6 +141,7 @@ description: >-
 8. 每个大节点结束时，以及用户要求"从头捋一遍"时，按时间线给：起点决定 → 每张票做了什么、结论一句话 → 现在的结论 → 没验证的是什么。
 9. 不替用户做方向决定；给建议时说明理由，列出不同选择的代价。
 10. 没有结束的事不说成结束：CI 还在跑、新 session 还没接上、合并还没推，都照实写。
+11. 交付收口汇报须自带可供用户或上层 Chief Of Staff 直接核验、无需读代码的素材：用平实语言说明目标、交付物及方案如何满足目标，并附客观证据（涉及 UI、网页或图表时必附真实截图文件路径；后端 / CLI / 策略改动附真实命令输出与独立 Review 结论），最后列明遗留风险与下一步。
 
 ## C8 结束
 

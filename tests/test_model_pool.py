@@ -116,6 +116,144 @@ class ModelPoolTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AGENT_FLEET_DIR": str(self.fleet)}):
             self.assertEqual(mod.find_fleet_probe(), self.fleet / "tools" / "probe.py")
 
+    def test_cognitive_tier_and_task_nature_forwarded(self):
+        proc = self.run_pool(
+            "--profile", "pro", "--role", "Master", "--task-nature", "design",
+            "--cognitive-tier", "brain", "--repo", "private", "--json",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertIs(payload["mock"], True)
+        self.assertEqual(
+            payload["argv"],
+            ["--profile", "pro", "--role", "Master", "--task-nature", "design",
+             "--cognitive-tier", "brain", "--repo", "private", "--json"],
+        )
+
+    def test_task_nature_only_delegates_without_all(self):
+        proc = self.run_pool("--task-nature", "research", "--repo", "public", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(
+            payload["argv"], ["--task-nature", "research", "--repo", "public", "--json"]
+        )
+
+    def test_cognitive_tier_without_role_rejected_before_delegation(self):
+        proc = self.run_pool("--cognitive-tier", "brain")
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn("mock", proc.stdout)
+        self.assertIn("--cognitive-tier requires --role or --task-nature", proc.stderr)
+
+    def test_standalone_invalid_inputs_exit_2(self):
+        proc = self.run_pool(
+            "--standalone", "--config", str(EXAMPLE_CONFIG),
+            "--task-nature", "nonsense",
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("unknown task nature", proc.stderr)
+
+        proc = self.run_pool(
+            "--standalone", "--config", str(EXAMPLE_CONFIG),
+            "--role", "nonexistent-role",
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("unknown role", proc.stderr)
+
+    def test_standalone_role_alias_infers_brain_tier(self):
+        proc = self.run_pool(
+            "--standalone", "--config", str(EXAMPLE_CONFIG),
+            "--role", "research", "--repo", "public", "--json",
+        )
+        self.assertIn(proc.returncode, (0, 1), proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["profile"], "brain")
+        self.assertEqual(payload["role"], "调研")
+        self.assertEqual(payload["cognitive_tier"], "brain")
+        self.assertEqual(payload["cognitive_tier_source"], "role")
+
+    def test_standalone_matrix_resolution(self):
+        proc = self.run_pool(
+            "--standalone", "--config", str(EXAMPLE_CONFIG),
+            "--task-nature", "research", "--repo", "public", "--json",
+        )
+        self.assertIn(proc.returncode, (0, 1), proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["profile"], "brain")
+        self.assertEqual(payload["role"], "调研")
+        self.assertEqual(payload["cognitive_tier"], "brain")
+        self.assertEqual(payload["profile_source"], "matrix")
+
+        proc = self.run_pool(
+            "--standalone", "--config", str(EXAMPLE_CONFIG),
+            "--task-nature", "implement", "--repo", "private", "--json",
+        )
+        self.assertIn(proc.returncode, (0, 1), proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["profile"], "pro")
+
+        proc = self.run_pool(
+            "--standalone", "--config", str(EXAMPLE_CONFIG),
+            "--cognitive-tier", "hands", "--role", "Master", "--repo", "public", "--json",
+        )
+        self.assertIn(proc.returncode, (0, 1), proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["profile"], "lite")
+
+    def test_standalone_legacy_unchanged(self):
+        proc = self.run_pool(
+            "--standalone", "--config", str(EXAMPLE_CONFIG), "--role", "Master",
+            "--repo", "public", "--json",
+        )
+        self.assertIn(proc.returncode, (0, 1), proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertIsNone(payload["profile"])
+        self.assertIsNone(payload["cognitive_tier"])
+        self.assertEqual(payload["routing_warnings"], [])
+
+    def test_standalone_fails_closed_without_matrix(self):
+        cfg = json.loads(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
+        del cfg["profile_matrix"]
+        tmp_cfg = Path(self.tmp.name) / "models-no-matrix.json"
+        tmp_cfg.write_text(json.dumps(cfg), encoding="utf-8")
+
+        proc = self.run_pool(
+            "--standalone", "--config", str(tmp_cfg),
+            "--cognitive-tier", "brain", "--role", "Master",
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("profile_matrix", proc.stderr)
+
+    def test_standalone_private_brain_excludes_public_only_and_non_all(self):
+        cfg = json.loads(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
+        cfg["plans"]["Cheap"] = {
+            "agent": "cheap",
+            "tier": "pro",
+            "allowed_repos": "public_only",
+        }
+        cfg["plans"]["TypoRepo"] = {
+            "agent": "typo",
+            "tier": "pro",
+            "allowed_repos": "public",
+        }
+        cfg["profiles"]["brain"]["routing"]["Master"].insert(0, "Cheap / cheap-1")
+        cfg["profiles"]["brain"]["routing"]["Master"].insert(1, "TypoRepo / typo-1")
+        tmp_cfg = Path(self.tmp.name) / "models-with-cheap.json"
+        tmp_cfg.write_text(json.dumps(cfg), encoding="utf-8")
+
+        proc = self.run_pool(
+            "--standalone", "--config", str(tmp_cfg),
+            "--cognitive-tier", "brain", "--role", "Master", "--repo", "private", "--json",
+        )
+        self.assertIn(proc.returncode, (0, 1), proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["profile"], "brain")
+        candidate_plans = [c["plan"] for c in payload["candidates"]]
+        self.assertNotIn("Cheap", candidate_plans)
+        self.assertNotIn("TypoRepo", candidate_plans)
+        skipped = {s["entry"]: s["reason"] for s in payload["skipped"]}
+        self.assertIn("Cheap / cheap-1", skipped)
+        self.assertIn("private repo", skipped["Cheap / cheap-1"])
+        self.assertIn("TypoRepo / typo-1", skipped)
+        self.assertIn("private repo", skipped["TypoRepo / typo-1"])
+
 
 if __name__ == "__main__":
     unittest.main()
