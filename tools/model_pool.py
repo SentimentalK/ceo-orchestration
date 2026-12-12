@@ -168,11 +168,21 @@ def format_dispatch_args(agent, model_id, effort, agents_cfg):
     return f"--agent {agent} --model {model_id} --effort {effort}"
 
 
+def resolve_role_name(cfg, routing, role_name):
+    if role_name in routing:
+        return role_name
+    aliases = cfg.get("role_aliases") or {}
+    canonical = aliases.get(role_name.lower())
+    if canonical and canonical in routing:
+        return canonical
+    raise ValueError(f"unknown role: {role_name} (available: {', '.join(routing)})")
+
+
 def resolve_candidates(cfg, plan_states, profile_name, role_name, repo_vis):
     profiles = cfg.get("profiles") or {}
     if profile_name:
         if profile_name not in profiles:
-            raise SystemExit(f"unknown profile: {profile_name} (available: {', '.join(profiles) or 'none'})")
+            raise ValueError(f"unknown profile: {profile_name} (available: {', '.join(profiles) or 'none'})")
         prof = profiles[profile_name]
         allowed_tiers = set(prof.get("allowed_tiers") or [])
         routing = prof.get("routing") or cfg.get("routing") or {}
@@ -180,13 +190,12 @@ def resolve_candidates(cfg, plan_states, profile_name, role_name, repo_vis):
         allowed_tiers = set()
         routing = cfg.get("routing") or {}
 
-    if role_name not in routing:
-        raise SystemExit(f"unknown role: {role_name} (available: {', '.join(routing)})")
+    canonical_role = resolve_role_name(cfg, routing, role_name)
 
     default_effort = cfg.get("default_effort", "high")
     agents_cfg = cfg.get("agents") or {}
     candidates, skipped = [], []
-    for entry in routing[role_name]:
+    for entry in routing[canonical_role]:
         parts = [p.strip() for p in entry.split("/", 1)]
         if len(parts) != 2:
             skipped.append({"entry": entry, "reason": "invalid format (expected 'Plan / model_id')"})
@@ -199,8 +208,8 @@ def resolve_candidates(cfg, plan_states, profile_name, role_name, repo_vis):
         if allowed_tiers and pstate["tier"] not in allowed_tiers:
             skipped.append({"entry": entry, "reason": f"tier '{pstate['tier']}' excluded by profile '{profile_name}'"})
             continue
-        if repo_vis == "private" and pstate["allowed_repos"] == "public_only":
-            skipped.append({"entry": entry, "reason": "public_only plan disallowed for private repo"})
+        if repo_vis == "private" and pstate["allowed_repos"] != "all":
+            skipped.append({"entry": entry, "reason": f"{pstate['allowed_repos']} plan disallowed for private repo"})
             continue
         if not pstate["available"]:
             skipped.append({"entry": entry, "reason": "; ".join(pstate["reasons"])})
@@ -216,7 +225,7 @@ def resolve_candidates(cfg, plan_states, profile_name, role_name, repo_vis):
             "usage": pstate["usage"],
             "args": format_dispatch_args(pstate["agent"], model_id, effort, agents_cfg),
         })
-    return candidates, skipped
+    return candidates, skipped, canonical_role
 
 
 def resolve_routing_context(cfg, profile_name, role_name, task_nature, cognitive_tier, repo_vis):
@@ -226,7 +235,7 @@ def resolve_routing_context(cfg, profile_name, role_name, task_nature, cognitive
     if task_nature:
         natures = cfg.get("task_natures") or {}
         if task_nature not in natures:
-            raise SystemExit(
+            raise ValueError(
                 f"unknown task nature: {task_nature} (available: {', '.join(natures) or 'none'})"
             )
         nature = natures[task_nature] or {}
@@ -235,7 +244,7 @@ def resolve_routing_context(cfg, profile_name, role_name, task_nature, cognitive
 
     role = role_name or nature_role
     if not role:
-        raise SystemExit("--role or --task-nature is required")
+        raise ValueError("--role or --task-nature is required")
 
     if cognitive_tier:
         tier, tier_source = cognitive_tier, "explicit"
@@ -246,7 +255,9 @@ def resolve_routing_context(cfg, profile_name, role_name, task_nature, cognitive
     elif nature_tier:
         tier, tier_source = nature_tier, "task_nature"
     else:
-        role_tier = (cfg.get("role_cognitive_tier") or {}).get(role)
+        aliases = cfg.get("role_aliases") or {}
+        canonical = aliases.get(role.lower(), role)
+        role_tier = (cfg.get("role_cognitive_tier") or {}).get(canonical)
         if role_tier:
             tier, tier_source = role_tier, "role"
         else:
@@ -263,7 +274,7 @@ def resolve_routing_context(cfg, profile_name, role_name, task_nature, cognitive
     elif tier:
         m = matrix.get(tier)
         if not m:
-            raise SystemExit(
+            raise ValueError(
                 f"models.json has no profile_matrix entry for repo={repo_vis} tier={tier}; add one or pass --profile"
             )
         profile, profile_source = m, "matrix"
@@ -289,7 +300,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     if args.cognitive_tier and not (args.role or args.task_nature):
-        sys.exit("--cognitive-tier requires --role or --task-nature")
+        print("--cognitive-tier requires --role or --task-nature", file=sys.stderr)
+        return 2
 
     if not args.config and not args.standalone:
         probe_py = find_fleet_probe()
@@ -298,7 +310,8 @@ def main(argv=None):
 
     cfg_path = Path(args.config) if args.config else DEFAULT_CONFIG
     if not cfg_path.is_file():
-        sys.exit(f"config not found: {cfg_path}")
+        print(f"config not found: {cfg_path}", file=sys.stderr)
+        return 2
     cfg = json.loads(cfg_path.read_text())
 
     orca = resolve_orca()
@@ -313,14 +326,18 @@ def main(argv=None):
     probe_warnings = [e for e in (inst_err, acct_err) if e]
 
     if args.role or args.task_nature:
-        profile, profile_source, role, tier, tier_source, warnings = resolve_routing_context(
-            cfg, args.profile, args.role, args.task_nature, args.cognitive_tier, args.repo
-        )
-        candidates, skipped = resolve_candidates(cfg, plan_states, profile, role, args.repo)
+        try:
+            profile, profile_source, role, tier, tier_source, warnings = resolve_routing_context(
+                cfg, args.profile, args.role, args.task_nature, args.cognitive_tier, args.repo
+            )
+            candidates, skipped, canonical_role = resolve_candidates(cfg, plan_states, profile, role, args.repo)
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            return 2
         payload = {
             "profile": profile,
             "profile_source": profile_source,
-            "role": role,
+            "role": canonical_role,
             "cognitive_tier": tier,
             "cognitive_tier_source": tier_source,
             "task_nature": args.task_nature,
@@ -333,7 +350,7 @@ def main(argv=None):
         if args.as_json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
-            header = f"profile={profile or 'default'} role={role} repo={args.repo}"
+            header = f"profile={profile or 'default'} role={canonical_role} repo={args.repo}"
             if tier is not None:
                 header += f" cognitive_tier={tier}({tier_source})"
             if args.task_nature:
