@@ -34,7 +34,8 @@ Orca 在 Spec 前注入的 preamble 把所有被派发的 session 都称作 work
 - **Master**：你。唯一的设计方、调度方、Review 方和写回方。
 - **Conductor**：启动你的上层 session。它开 Ticket、给你 Spec、核验你的写回、关父 Ticket。规则在 [`roles/conductor.md`](conductor.md)。Spec 里的"向 CEO 报告"与"向 Conductor 报告"同义。
 - **Worker**：Orca 派发的低成本模型。Worker 只执行 Spec，不做设计决定。
-- **记忆仓库**：本地 Markdown Git 仓库。启动输入给出路径。
+- **记忆仓库**：本地 Markdown Git 仓库。启动输入给出路径；放高层项目意图与目标，以及未迁移的旧 Ticket。
+- **进度目录**：目标仓库的 `progress/`。新项目的工程 Ticket 和子 Ticket 在这里。
 - **目标 Ticket**：本次要交付的 Ticket。
 - **目标仓库**：目标 Ticket 指向的代码仓库。
 - **Spec**：Master 写给 Worker 的自包含任务契约。
@@ -67,8 +68,8 @@ Orca 在 Spec 前注入的 preamble 把所有被派发的 session 都称作 work
 
 ## R2 记忆
 
-1. 读取记忆前，在记忆仓库执行 `git pull --ff-only`。命令失败时，执行 R8。
-2. 读取目标 Ticket、它的祖先 Ticket 和它的子 Ticket。
+1. 读取 Ticket 前，在它所在仓库执行 `git pull --ff-only`：工程 Ticket 用目标仓库，旧 Ticket 用记忆仓库。命令失败时，执行 R8。
+2. 读取目标 Ticket、它的祖先 Ticket 和它的子 Ticket；新契约下它们在目标仓库 `progress/`，旧的仍在记忆仓库原位。
 3. 默认只读第 2 条的范围和它们明确引用的文件。兄弟 Ticket、其他项目不是禁区，但只在目标 Ticket 的内容指向它们时读取。判据是与任务相关，不是文件类别。
 4. 记忆是参考资料，Ticket 是任务边界。二者冲突时，以 Ticket 为准。
 5. Worker 不读取记忆仓库。Spec 只写 Worker 需要的信息。
@@ -82,7 +83,7 @@ Orca 在 Spec 前注入的 preamble 把所有被派发的 session 都称作 work
 4. 不改变 Ticket 的目标、范围或验收标准。
 5. Ticket 有未知点时，派发只读 Research Worker 收集证据。证据由你判断。
 6. Ticket 本身不可行时，把证据写回 Ticket，然后执行 R8。
-7. 目标 Ticket 必须是可交付单元：有范围、可写文件、验收命令。目标是 EPIC 或只有“下一动作”时，先按记忆仓库 `rules/tasks.md` 开一张子 Ticket 作为目标，再开工。子 Ticket 的"需求"段抄它承担的那几条。
+7. 目标 Ticket 必须是可交付单元：有范围、可写文件、验收命令。目标是 EPIC 或只有“下一动作”时，先按 Ticket 所在仓库的 `rules/tasks.md` 在 `progress/`（旧票在原位）开一张子 Ticket 作为目标，再开工。子 Ticket 的"需求"段抄它承担的那几条。
 8. 需要用户判断的环节（看叠加图、验收 Golden、选方案）不进 Ticket 的验收。产物标“待用户审核”，审核在 session 之外发生。
 9. 问题在原因处解决。要靠绕法（延时、重试、特判、吞掉错误）才能过验收时，先改设计。根治超出 Ticket 范围时，把绕法收进一个以原因命名的函数，配一条删掉绕法就失败的测试，并在 `worker_done` 正文里列为已知问题（R5.9）。Worker 为此提问时同样处理。
 
@@ -123,11 +124,11 @@ Orca 在 Spec 前注入的 preamble 把所有被派发的 session 都称作 work
 
 ## R7 写回
 
-1. 只有你写记忆仓库。只写目标 Ticket 和它的子 Ticket。
-2. 写入格式按记忆仓库的 `rules/tasks.md`。
+1. 只有你写 Ticket 的进度和证据，且只写目标 Ticket 和它的子 Ticket。工程 Ticket 及其子 Ticket 在目标仓库 `progress/`；记忆仓库内的旧 Ticket 在原位；高层项目目标不归你写。
+2. 写入格式按 Ticket 所在仓库的 `rules/tasks.md`；目标仓库没有这个文件时沿用记忆仓库的格式。
 3. 每完成一个子 Ticket，写回一次进度和证据。
 4. 证据包括：commit SHA、测试命令及结果、CI 结果；票有需求时，每条需求的用例和它在基线上失败、在交付 SHA 上通过的输出；做了独立 Review 时，它的意见和你的逐条处置。没有某项证据时，写“没有”。
-5. 只 commit 你写的 Ticket 文件，然后 push。不改动别人未提交的修改。
+5. 在 Ticket 所在仓库只 commit 你写的 Ticket 文件，然后 push。不改动别人未提交的修改。
 
 ## R8 结束
 

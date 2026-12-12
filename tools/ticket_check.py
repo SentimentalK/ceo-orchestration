@@ -5,7 +5,8 @@ Usage: ticket_check.py <ticket.md> [--repo <target repo> --branch <target branch
 
 Checks what roles/conductor.md C2.2, C2.8, C5.5 and C6 ask for. With --repo and --branch,
 every commit SHA cited in the ticket that exists in the repo must be on the branch.
-The ticket format itself belongs to the memory repo's rules/tasks.md.
+The ticket format itself belongs to the rules/tasks.md of the repo holding the ticket:
+the target repo's progress/ for engineering tickets, or the memory repo for legacy ones.
 """
 import re
 import subprocess

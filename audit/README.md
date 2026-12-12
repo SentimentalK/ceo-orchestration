@@ -36,7 +36,7 @@ python3 audit/audit.py --since <commit|ISO 时间> [--until <commit|ISO 时间>]
 
 | 查什么 | 规则 | 怎么查 |
 | --- | --- | --- |
-| Conductor 自己干活（写代码、跑实验、逐行读 diff） | conductor C1.4 | Conductor transcript 里 `Edit` / `Write` 工具调用（Ticket / 记忆仓库以外）、跑训练或采集的 `Bash` |
+| Conductor 自己干活（写代码、跑实验、逐行读 diff） | conductor C1.4 | Conductor transcript 里 `Edit` / `Write` 工具调用（目标仓库 `progress/` 或记忆仓库里的 Ticket 以外）、跑训练或采集的 `Bash` |
 | Master 自己实现却没有声明，或 Conductor 没按自实现核验 | master R4.10，conductor C5.8 | Master transcript 里对目标仓库的写入；对照它派的 Worker 数、`worker_done` 正文有没有"自实现"、Conductor 有没有看 diff 范围并跑验收 |
 | 自实现的改动没有独立 Review，或意见没有处置 | master R4.10、R7.4，review.md 规则 5 | 自实现的 Master 有没有派只读 Review Worker、用的是不是别的模型；写回里每条意见有没有处置 |
 | 注释和绕法进了目标分支 | review.md 检查项 5，master R3.9 | 票的 diff 里新增的注释行，逐行归类（外部约束 / 复述 / 经过 / 解释绕法）；新增的延时、重试、特判有没有列为已知问题 |
