@@ -3,27 +3,28 @@
 
 Usage: verify.py <repo path> <sha> <target branch> [--base <sha> --allow <glob> ...] [--require-ci]
 With --base and --allow, also list files changed in base..sha outside the allowed
-globs (the ticket's writable paths). A repo without any .github/workflows
-*.yml|*.yaml reports `ci: not_configured`; that passes unless --require-ci is
-given. With workflows, a failed gh query, no runs for the SHA, or a run that did
-not finish success fails the CI check. Exit 0 only when every check passes.
+globs (the ticket's writable paths). The target commit's tree decides whether CI
+is configured: no .github/workflows *.yml|*.yaml reports `ci: not_configured`,
+which passes unless --require-ci is given. With workflows, a failed gh query,
+no runs for the SHA, or a run that did not finish success fails the CI check.
+Exit 0 only when every check passes.
 """
 import fnmatch
 import json
 import subprocess
 import sys
-from pathlib import Path
 
 
 def run(repo, *cmd):
     return subprocess.run(cmd, cwd=repo, capture_output=True, text=True)
 
 
-def workflows_configured(repo):
-    root = Path(repo) / ".github" / "workflows"
-    if not root.is_dir():
-        return False
-    return any(p.is_file() and p.suffix in (".yml", ".yaml") for p in root.rglob("*"))
+def workflows_configured(repo, sha):
+    p = run(repo, "git", "ls-tree", "-r", "--name-only", sha, "--", ".github/workflows")
+    if p.returncode != 0:
+        return None
+    return any(name.endswith((".yml", ".yaml"))
+               for name in p.stdout.splitlines() if name.strip())
 
 
 def main():
@@ -43,7 +44,11 @@ def main():
     print(f"on origin/{branch}: {'yes' if on_branch else 'NO'}")
     ok &= on_branch
 
-    if not workflows_configured(repo):
+    ci_configured = workflows_configured(repo, full or sha)
+    if ci_configured is None:
+        print("ci: could not inspect the commit tree")
+        ok = False
+    elif not ci_configured:
         print("ci: not_configured")
         if require_ci:
             ok = False

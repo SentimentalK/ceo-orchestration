@@ -76,6 +76,25 @@ class VerifyTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("ci: not_configured", proc.stdout)
 
+    def test_uncommitted_workflow_is_not_configured(self):
+        workflows = self.repo / ".github" / "workflows"
+        workflows.mkdir(parents=True)
+        (workflows / "ci.yml").write_text("name: ci\non: push\njobs: {}\n", encoding="utf-8")
+        proc = self.verify()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("ci: not_configured", proc.stdout)
+
+    def test_file_outside_allowed_scope_fails(self):
+        base = self.sha()
+        (self.repo / "extra.txt").write_text("x\n", encoding="utf-8")
+        self.git("add", "extra.txt")
+        self.git("commit", "-q", "-m", "extra")
+        self.git("push", "-q", "origin", "main")
+        proc = self.verify("--base", base, "--allow", "README.md")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("1 outside the allowed paths", proc.stdout)
+        self.assertIn("outside: extra.txt", proc.stdout)
+
     def test_workflows_with_unavailable_gh_fails(self):
         self.add_workflow()
         proc = self.verify(env=self.fake_gh_failure())

@@ -97,7 +97,7 @@ description: >-
 
 1. 命令和已知的坑见 `references/orca.md`。
 2. 一个项目一个 Run。`run-create` 时填 `--objective`，带上本目录 `VERSION` 文件的版本号，写明"Conductor run for <项目>（rules=<版本>）：一张 Ticket 一个 Master"。
-3. 启动 Master：`orchestration worker-start --run <run> --spec "<Spec>" --worktree <new-child|current> --json`。派发前运行 `tools/model_pool.py --role Master --repo <public|private> --cognitive-tier <brain|hands>` 核对本机当前已装 CLI 与可用额度；认知档按 C3.9 定，工具按可见性 × 认知档推出 profile，也可以用 `--task-nature <任务性质>` 让工具同时推出角色与认知档；用户指定了 profile 时加 `--profile`，它覆盖推断。按返回顺序选型，并在 Spec 里写明本票的认知档与 profile。大脑档没有可用候选时不降到手脚档：等额度恢复，或交给用户决定。Spec 写成文件并留着以便复查；派发前 `tools/spec_check.py master <文件>` 通过。选 `--worktree`：外部 bot 为这个 Conductor 新开工作区时用 `new-child`；Conductor 已在目标仓库的工作区里运行时用 `current`。
+3. 启动 Master：`orchestration worker-start --run <run> --spec "<Spec>" --worktree <new-child|current> --json`。派发前运行 `tools/model_pool.py --role Master --repo-path <目标仓库> --cognitive-tier <brain|hands>` 核对本机当前已装 CLI 与可用额度；认知档按 C3.9 定，工具按可见性 × 认知档推出 profile，也可以用 `--task-nature <任务性质>` 让工具同时推出角色与认知档；用户指定了 profile 时加 `--profile`，它覆盖推断。按返回顺序选型，并在 Spec 里写明本票的认知档与 profile。大脑档没有可用候选时不降到手脚档：等额度恢复，或交给用户决定。Spec 写成文件并留着以便复查；派发前 `tools/spec_check.py master <文件>` 通过。选 `--worktree`：外部 bot 为这个 Conductor 新开工作区时用 `new-child`；Conductor 已在目标仓库的工作区里运行时用 `current`。
 4. 依赖 git 外数据（权重、语料、输出目录）的 Master 跑在主工作区，同一时间只有一个 Master，避免共享 git index 冲突。
 5. 等待用后台 `check --run <run> --wait --types "worker_done,escalation,question" --timeout-ms 1500000 --json`。一个 Run 同时只允许一个 waiter；被 `waiter_exists` 拒绝说明旧 waiter 还在，不是故障。
 6. 超时和空结果是检查点。每次超时后重挂 waiter，按 `references/resilience.md` 第 2 条看一遍，向用户一句话汇报进度。

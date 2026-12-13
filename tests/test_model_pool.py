@@ -41,13 +41,14 @@ class ModelPoolTests(unittest.TestCase):
         # Keep local fallback deterministic: no live Orca state needed.
         self.env["ORCA_CLI_COMMAND"] = "/bin/false"
 
-    def run_pool(self, *args):
+    def run_pool(self, *args, cwd=None):
         return subprocess.run(
             [sys.executable, str(MODEL_POOL), *args],
             capture_output=True,
             text=True,
             env=self.env,
             timeout=60,
+            cwd=cwd,
         )
 
     def git_repo(self, name="target", origin="https://github.com/acme/demo.git"):
@@ -158,7 +159,7 @@ class ModelPoolTests(unittest.TestCase):
         self.assertEqual(payload["visibility_source"], "gh_verified")
         self.assertNotIn("Cheap", [c["plan"] for c in payload["candidates"]])
         skipped = {s["entry"]: s["reason"] for s in payload["skipped"]}
-        self.assertIn("private repo", skipped["Cheap / cheap-1"])
+        self.assertIn("disallowed for this repo", skipped["Cheap / cheap-1"])
 
     def test_repo_path_unverifiable_fails_closed_to_private(self):
         repo = self.git_repo(origin=None)
@@ -178,16 +179,66 @@ class ModelPoolTests(unittest.TestCase):
         self.assertEqual(payload["visibility_source"], "fail_closed_unverified")
 
     def test_repo_path_local_exemption_allows_public_only(self):
-        self.fake_gh({"isPrivate": True, "visibility": "private"})
         cfg = self.public_only_config({
-            "repos": {"acme/demo": {"visibility": "public", "allow_public_models": True}},
+            "repos": {"acme/demo": {"visibility": "private", "allow_public_models": True}},
         })
         proc = self.query_repo(self.git_repo(), config=cfg)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         payload = json.loads(proc.stdout)
-        self.assertEqual(payload["repo_visibility"], "public")
+        self.assertEqual(payload["repo_visibility"], "private")
+        self.assertEqual(payload["repo"], "private")
         self.assertEqual(payload["visibility_source"], "local_exemption")
         self.assertIn("Cheap", [c["plan"] for c in payload["candidates"]])
+
+    def test_explicit_private_filters_even_when_path_is_public(self):
+        self.fake_gh({"isPrivate": False, "visibility": "public"})
+        proc = self.query_repo(self.git_repo(), "--repo", "private")
+        self.assertIn(proc.returncode, (0, 1), proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["repo"], "private")
+        self.assertEqual(payload["repo_visibility"], "public")
+        self.assertNotIn("Cheap", [c["plan"] for c in payload["candidates"]])
+
+    def test_gh_without_visibility_fields_fails_closed(self):
+        self.fake_gh({})
+        proc = self.query_repo(self.git_repo())
+        self.assertIn(proc.returncode, (0, 1), proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["repo_visibility"], "private")
+        self.assertEqual(payload["visibility_source"], "fail_closed_unverified")
+
+    def test_slug_key_is_case_insensitive(self):
+        cfg = self.public_only_config({
+            "repos": {"ACME/DEMO": {"visibility": "private", "allow_public_models": True}},
+        })
+        proc = self.query_repo(self.git_repo(), config=cfg)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["visibility_source"], "local_exemption")
+        self.assertIn("Cheap", [c["plan"] for c in payload["candidates"]])
+
+    def test_tilde_path_key_is_expanded(self):
+        self.env["HOME"] = self.tmp.name
+        cfg = self.public_only_config({
+            "repos": {"~/target": {"visibility": "private", "allow_public_models": True}},
+        })
+        proc = self.query_repo(self.git_repo(), config=cfg)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["visibility_source"], "local_exemption")
+
+    def test_relative_path_key_is_resolved(self):
+        cfg = self.public_only_config({
+            "repos": {"target": {"visibility": "private", "allow_public_models": True}},
+        })
+        repo = self.git_repo()
+        proc = self.run_pool(
+            "--standalone", "--config", str(cfg), "--role", "Master",
+            "--repo-path", str(repo), "--json", cwd=self.tmp.name,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["visibility_source"], "local_exemption")
 
     def test_repo_path_local_exemption_requires_allow_public_models(self):
         self.fake_gh({"isPrivate": True, "visibility": "private"})
@@ -380,9 +431,9 @@ class ModelPoolTests(unittest.TestCase):
         self.assertNotIn("TypoRepo", candidate_plans)
         skipped = {s["entry"]: s["reason"] for s in payload["skipped"]}
         self.assertIn("Cheap / cheap-1", skipped)
-        self.assertIn("private repo", skipped["Cheap / cheap-1"])
+        self.assertIn("disallowed for this repo", skipped["Cheap / cheap-1"])
         self.assertIn("TypoRepo / typo-1", skipped)
-        self.assertIn("private repo", skipped["TypoRepo / typo-1"])
+        self.assertIn("disallowed for this repo", skipped["TypoRepo / typo-1"])
 
 
 if __name__ == "__main__":

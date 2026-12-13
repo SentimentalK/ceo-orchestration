@@ -87,7 +87,7 @@ def load_orca(db_path, since, until):
     dispatches = []
     for row in db.execute("""
         select c.*, t.task_title, t.display_name, t.status as task_status, t.spec as task_spec,
-               w.start_options, w.worktree_id
+               t.parent_id as task_parent_id, w.start_options, w.worktree_id
         from dispatch_contexts c
         left join tasks t on t.id = c.task_id
         left join worker_dispatches w on w.dispatch_id = c.id"""):
@@ -121,12 +121,15 @@ def load_orca(db_path, since, until):
             "assignee_handle": row["assignee_handle"],
             "worktree_path": dispatch_worktree_path(row["worktree_id"], opts),
             "task_spec": row["task_spec"],
+            "origin_ref": row["origin_ref"],
+            "task_parent_id": row["task_parent_id"],
             "start_options": opts,
             "source": "local",
         })
     try:
         remote_rows = db.execute("""
-            select r.*, t.task_title, t.display_name, t.spec as task_spec
+            select r.*, t.task_title, t.display_name, t.spec as task_spec,
+                   t.parent_id as task_parent_id
             from remote_dispatches r
             left join tasks t on t.id = r.task_id""").fetchall()
     except sqlite3.OperationalError:
@@ -168,6 +171,8 @@ def load_orca(db_path, since, until):
             "assignee_handle": None,
             "worktree_path": dispatch_worktree_path(row["worktree_id"], {}),
             "task_spec": row["task_spec"],
+            "origin_ref": None,
+            "task_parent_id": row["task_parent_id"],
             "start_options": {},
             "source": "remote",
         })
@@ -423,12 +428,16 @@ def summarize(dispatches, conductors, msg_types, unreleased, privacy_unverified=
     }
 
 
+def dispatch_item_key(d):
+    return d.get("origin_ref") or d.get("task_parent_id") or d.get("task_id")
+
+
 def flag_flat_m_task(dispatches):
     children = {d["creator_dispatch_id"] for d in dispatches if d["creator_dispatch_id"]}
     groups = defaultdict(list)
     for d in dispatches:
         if not d.get("retry_of"):
-            groups[(d["run_id"], d["task_id"])].append(d)
+            groups[(d["run_id"], dispatch_item_key(d))].append(d)
     out = []
     for members in groups.values():
         depth_one = [d for d in members if d["depth"] == 1]
@@ -457,38 +466,39 @@ def flag_leftover_worktree(dispatches, unreleased):
 
 
 def flag_merge_before_review(dispatches, messages):
-    by_run = defaultdict(list)
+    by_handle = {(d["run_id"], d["assignee_handle"]): d for d in dispatches if d["assignee_handle"]}
+    by_handle_any = {d["assignee_handle"]: d for d in dispatches if d["assignee_handle"]}
+    reviews = defaultdict(list)
     for d in dispatches:
-        by_run[d["run_id"]].append(d)
+        if REVIEW_DISPATCH_RE.search(d.get("title") or ""):
+            reviews[(d["run_id"], dispatch_item_key(d))].append(d)
     out = []
-    for run_id, members in by_run.items():
-        reviews = [d for d in members
-                   if REVIEW_DISPATCH_RE.search(d.get("title") or "")
-                   or REVIEW_DISPATCH_RE.search(d.get("task_spec") or "")]
-        completed = [d for d in reviews if epoch_of(d["completed_at"]) is not None]
-        last_review = max(completed, key=lambda d: epoch_of(d["completed_at"])) if completed else None
-        deadline = epoch_of(last_review["completed_at"]) if last_review else None
-        merges = sorted((m for m in messages if m["run_id"] == run_id
-                         and m["type"] in ("worker_done", "status")
-                         and (MERGE_MESSAGE_RE.search(m["body"] or "")
-                              or "origin/main" in (m["body"] or "").lower())),
-                        key=lambda m: m["created_at"])
-        if not merges:
+    for msg in sorted(messages, key=lambda m: m["created_at"]):
+        if msg["type"] not in ("worker_done", "status"):
             continue
-        msg = merges[0]
-        if deadline is not None and msg["created_at"] >= deadline:
+        body = msg["body"] or ""
+        if not MERGE_MESSAGE_RE.search(body) and "origin/main" not in body.lower():
+            continue
+        sender = by_handle.get((msg["run_id"], msg["from_handle"])) or by_handle_any.get(msg["from_handle"])
+        if sender is None:
+            continue
+        completed = [d for d in reviews.get((msg["run_id"], dispatch_item_key(sender)), [])
+                     if epoch_of(d["completed_at"]) is not None]
+        last_review = max(completed, key=lambda d: epoch_of(d["completed_at"])) if completed else None
+        if last_review is not None and msg["created_at"] >= epoch_of(last_review["completed_at"]):
             continue
         review_ref = last_review["dispatch_id"] if last_review else "no review dispatch"
-        out.append({"kind": "merge_before_review", "dispatch_id": msg["id"],
+        out.append({"kind": "merge_before_review", "dispatch_id": sender["dispatch_id"],
                     "detail": f"message {msg['id']} before {review_ref}"})
     return out
 
 
-def repo_private(entry):
+def repo_allows_public(entry):
     if not isinstance(entry, dict):
+        return False
+    if str(entry.get("visibility") or "").strip().lower() == "public":
         return True
-    return not (str(entry.get("visibility") or "").strip().lower() == "public"
-                and entry.get("allow_public_models") is True)
+    return entry.get("allow_public_models") is True
 
 
 def repo_key_matches(key, targets):
@@ -509,6 +519,7 @@ def privacy_targets(d):
     if path:
         targets.add(path)
         targets.add(Path(path).name)
+        targets.add(Path(path).parent.name)
     return targets
 
 
@@ -536,7 +547,7 @@ def flag_privacy_violation(dispatches, cfg):
         if matched is None:
             unverified += 1
             continue
-        if repo_private(repos[matched]):
+        if not repo_allows_public(repos[matched]):
             out.append({"kind": "privacy_violation", "dispatch_id": d["dispatch_id"],
                         "detail": f"{launch} on {matched}"})
     return out, unverified
@@ -580,13 +591,15 @@ def main():
     conductors = attach_transcripts(dispatches, since)
     models_cfg = json.loads((REPO / "models.json").read_text()) if (REPO / "models.json").is_file() else None
     privacy_flags, privacy_unverified = flag_privacy_violation(dispatches, models_cfg)
+    flags_out = flags(dispatches, unreleased, messages, privacy_flags)
     for d in dispatches:
-        d.pop("assignee_handle")
+        for key in ("assignee_handle", "task_spec", "start_options", "origin_ref", "task_parent_id"):
+            d.pop(key, None)
     print(json.dumps({
         "window": {"since": args.since, "until": args.until or "now",
                    "since_utc": iso(since), "until_utc": iso(until)},
         "summary": summarize(dispatches, conductors, msg_types, unreleased, privacy_unverified),
-        "flags": flags(dispatches, unreleased, messages, privacy_flags),
+        "flags": flags_out,
         "runs": runs,
         "conductor_sessions": conductors,
         "dispatches": dispatches,

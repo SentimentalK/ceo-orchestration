@@ -133,6 +133,8 @@ def gh_repo_visibility(slug):
     if not isinstance(data, dict):
         return None, "gh returned unexpected json"
     visibility = str(data.get("visibility") or "").strip().lower()
+    if not isinstance(data.get("isPrivate"), bool) and visibility not in ("public", "private", "internal"):
+        return None, "gh returned no visibility"
     private = data.get("isPrivate") is True or visibility in ("private", "internal")
     return private, f"{'private' if private else 'public'} per gh"
 
@@ -143,11 +145,14 @@ def find_repo_entry(repos, path, slug):
         if key.startswith("name:"):
             if key[len("name:"):] == path.name:
                 return key, entry
-        elif key.startswith("/"):
-            if Path(key) == path:
+        else:
+            try:
+                if Path(key).expanduser().resolve() == path:
+                    return key, entry
+            except (OSError, RuntimeError):
+                pass
+            if slug and key.lower() == slug.lower():
                 return key, entry
-        elif slug and key == slug:
-            return key, entry
     return None, None
 
 
@@ -259,7 +264,7 @@ def resolve_role_name(cfg, routing, role_name):
     raise ValueError(f"unknown role: {role_name} (available: {', '.join(routing)})")
 
 
-def resolve_candidates(cfg, plan_states, profile_name, role_name, repo_vis):
+def resolve_candidates(cfg, plan_states, profile_name, role_name, allow_public_models):
     profiles = cfg.get("profiles") or {}
     if profile_name:
         if profile_name not in profiles:
@@ -289,8 +294,9 @@ def resolve_candidates(cfg, plan_states, profile_name, role_name, repo_vis):
         if allowed_tiers and pstate["tier"] not in allowed_tiers:
             skipped.append({"entry": entry, "reason": f"tier '{pstate['tier']}' excluded by profile '{profile_name}'"})
             continue
-        if repo_vis == "private" and pstate["allowed_repos"] != "all":
-            skipped.append({"entry": entry, "reason": f"{pstate['allowed_repos']} plan disallowed for private repo"})
+        if not allow_public_models and pstate["allowed_repos"] != "all":
+            skipped.append({"entry": entry,
+                            "reason": f"{pstate['allowed_repos']} plan disallowed for this repo"})
             continue
         if not pstate["available"]:
             skipped.append({"entry": entry, "reason": "; ".join(pstate["reasons"])})
@@ -427,13 +433,21 @@ def main(argv=None):
               f"{repo_vis} ({visibility_source}: {visibility_detail})", file=sys.stderr)
         return 2
     repo_flag = args.repo or repo_vis
+    if args.repo == "private":
+        filter_vis, allow_public_models = "private", False
+    elif args.repo == "public":
+        filter_vis, allow_public_models = "public", True
+    else:
+        filter_vis = repo_vis
+        allow_public_models = repo_vis == "public" or visibility_source == "local_exemption"
 
     if args.role or args.task_nature:
         try:
             profile, profile_source, role, tier, tier_source, warnings = resolve_routing_context(
-                cfg, args.profile, args.role, args.task_nature, args.cognitive_tier, repo_vis
+                cfg, args.profile, args.role, args.task_nature, args.cognitive_tier, filter_vis
             )
-            candidates, skipped, canonical_role = resolve_candidates(cfg, plan_states, profile, role, repo_vis)
+            candidates, skipped, canonical_role = resolve_candidates(
+                cfg, plan_states, profile, role, allow_public_models)
         except ValueError as e:
             print(str(e), file=sys.stderr)
             return 2

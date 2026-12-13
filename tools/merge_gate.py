@@ -33,6 +33,8 @@ def check_branch(repo, base):
         detail = (p.stderr or p.stdout).strip().splitlines()
         return {"name": "branch", "ok": False, "detail": detail[0] if detail else "not a git repository",
                 "skipped": False}, branch
+    if not branch or branch == "HEAD":
+        return {"name": "branch", "ok": False, "detail": "detached HEAD", "skipped": False}, branch
     if branch in TARGET_BRANCHES or branch == base:
         return {"name": "branch", "ok": False, "detail": f"on target branch {branch}", "skipped": False}, branch
     return {"name": "branch", "ok": True, "detail": branch, "skipped": False}, branch

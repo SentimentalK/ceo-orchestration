@@ -87,6 +87,27 @@ class MergeGateTests(unittest.TestCase):
         self.assertIn("ok branch", proc.stdout)
         self.assertIn("merge_gate: PASS", proc.stdout)
 
+    def test_detached_head_fails(self):
+        self.feature_branch()
+        self.git("checkout", "-q", "--detach")
+        proc = self.gate("--tier", "s")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("FAIL branch", proc.stdout)
+        self.assertIn("detached HEAD", proc.stdout)
+
+    def test_base_master_on_master_branch_fails(self):
+        self.git("checkout", "-q", "-b", "master")
+        proc = self.gate("--base", "master")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("FAIL branch", proc.stdout)
+        self.assertIn("master", proc.stdout)
+
+    def test_tier_l_requires_review_dispatch(self):
+        self.feature_branch()
+        proc = self.gate("--tier", "l", "--test-cmd", "true")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("FAIL review", proc.stdout)
+
     def test_tier_m_requires_review_dispatch(self):
         self.feature_branch()
         proc = self.gate("--tier", "m")
