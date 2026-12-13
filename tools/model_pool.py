@@ -3,9 +3,16 @@
 
 Usage:
   model_pool.py [--config models.json | --standalone] [--json]
-  model_pool.py [--profile <name>] (--role <role> | --task-nature <nature>) [--cognitive-tier <brain|hands>] [--repo <public|private>] [--json]
+  model_pool.py [--profile <name>] (--role <role> | --task-nature <nature>) [--cognitive-tier <brain|hands>] [--repo <public|private>] [--repo-path <path>] [--json]
 
 --cognitive-tier / --task-nature are forwarded to agent-fleet probe only when set.
+--repo is forwarded only when given.
+
+--repo-path resolves the target repo's visibility fail-closed: a matching entry
+in models.json "repos" exempts it, otherwise the GitHub slug of its origin
+remote is checked with `gh repo view`, and anything unverifiable counts as
+private. `--repo public` against a repo that does not resolve to public exits 2.
+The local path uses that visibility for candidate filtering.
 
 Reads plan purposes/policies from models.json and probes live machine state via
 `orca agent installed --json` and `orca account list --json`. Exits 1 when a
@@ -18,6 +25,7 @@ script delegates to its tools/probe.py and forwards the query flags. Pass
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -27,6 +35,9 @@ REPO = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = REPO / "models.json"
 DEFAULT_THRESHOLD = 95
 FLEET_REL = Path("tools") / "probe.py"
+
+GITHUB_SLUG_RE = re.compile(r"github\.com[:/]([^/\s:]+)/([^/\s]+?)(?:\.git)?/?$")
+GH_TIMEOUT_S = 10
 
 ACCOUNT_KEY_MAP = {
     "antigravity": "antigravity",
@@ -79,7 +90,10 @@ def delegate_to_probe(probe_py, args):
         cmd += ["--cognitive-tier", args.cognitive_tier]
     if not (args.role or args.profile or args.task_nature or args.cognitive_tier):
         cmd.append("--all")
-    cmd += ["--repo", args.repo]
+    if args.repo:
+        cmd += ["--repo", args.repo]
+    if args.repo_path:
+        cmd += ["--repo-path", args.repo_path]
     if args.threshold is not None:
         cmd += ["--threshold", str(args.threshold)]
     if args.as_json:
@@ -87,6 +101,73 @@ def delegate_to_probe(probe_py, args):
     sys.stdout.flush()
     sys.stderr.flush()
     return subprocess.run(cmd, check=False).returncode
+
+
+def git_origin_slug(path):
+    p = subprocess.run(["git", "-C", str(path), "remote", "get-url", "origin"],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        lines = [line for line in (p.stderr or p.stdout).splitlines() if line.strip()]
+        return None, lines[0] if lines else f"git remote get-url origin exit {p.returncode}"
+    m = GITHUB_SLUG_RE.search(p.stdout.strip())
+    if not m:
+        return None, f"origin is not a GitHub remote: {p.stdout.strip()}"
+    return f"{m.group(1)}/{m.group(2)}", None
+
+
+def gh_repo_visibility(slug):
+    try:
+        p = subprocess.run(["gh", "repo", "view", slug, "--json", "isPrivate,visibility"],
+                           capture_output=True, text=True, timeout=GH_TIMEOUT_S)
+    except FileNotFoundError:
+        return None, "gh not found"
+    except subprocess.TimeoutExpired:
+        return None, f"gh timed out after {GH_TIMEOUT_S}s"
+    if p.returncode != 0:
+        lines = [line for line in (p.stderr or p.stdout).splitlines() if line.strip()]
+        return None, lines[0] if lines else f"gh exit {p.returncode}"
+    try:
+        data = json.loads(p.stdout)
+    except ValueError as e:
+        return None, f"gh returned invalid json: {e}"
+    if not isinstance(data, dict):
+        return None, "gh returned unexpected json"
+    visibility = str(data.get("visibility") or "").strip().lower()
+    private = data.get("isPrivate") is True or visibility in ("private", "internal")
+    return private, f"{'private' if private else 'public'} per gh"
+
+
+def find_repo_entry(repos, path, slug):
+    for key, entry in (repos or {}).items():
+        key = str(key)
+        if key.startswith("name:"):
+            if key[len("name:"):] == path.name:
+                return key, entry
+        elif key.startswith("/"):
+            if Path(key) == path:
+                return key, entry
+        elif slug and key == slug:
+            return key, entry
+    return None, None
+
+
+def resolve_repo_visibility(repo_path, cfg):
+    path = Path(repo_path).expanduser()
+    if not path.is_dir():
+        raise ValueError(f"--repo-path is not a directory: {path}")
+    path = path.resolve()
+    slug, remote_detail = git_origin_slug(path)
+    key, entry = find_repo_entry(cfg.get("repos"), path, slug)
+    if isinstance(entry, dict) and entry.get("allow_public_models") is True:
+        visibility = str(entry.get("visibility") or "").strip().lower()
+        if visibility in ("public", "private"):
+            return visibility, "local_exemption", f"{key}: {entry.get('reason') or 'local exemption'}"
+    if slug is None:
+        return "private", "fail_closed_unverified", remote_detail
+    private, gh_detail = gh_repo_visibility(slug)
+    if private is None:
+        return "private", "fail_closed_unverified", gh_detail
+    return ("private" if private else "public"), "gh_verified", gh_detail
 
 
 def run_orca_json(orca_cmd, *args):
@@ -294,13 +375,18 @@ def main(argv=None):
                     help="cognitive tier axis: brain (frontier 0->1) or hands (spec-driven execution)")
     ap.add_argument("--task-nature", default=None,
                     help="task nature (e.g. research, design, implement, gathering); implies tier and default role")
-    ap.add_argument("--repo", choices=("public", "private"), default="public")
+    ap.add_argument("--repo", choices=("public", "private"), default=None)
+    ap.add_argument("--repo-path", default=None, help="target repo path; resolves its visibility fail-closed")
     ap.add_argument("--threshold", type=int, default=None)
     ap.add_argument("--json", action="store_true", dest="as_json")
     args = ap.parse_args(argv)
 
     if args.cognitive_tier and not (args.role or args.task_nature):
         print("--cognitive-tier requires --role or --task-nature", file=sys.stderr)
+        return 2
+
+    if args.repo_path and not Path(args.repo_path).expanduser().is_dir():
+        print(f"--repo-path is not a directory: {args.repo_path}", file=sys.stderr)
         return 2
 
     if not args.config and not args.standalone:
@@ -325,12 +411,29 @@ def main(argv=None):
     plan_states = evaluate_plans(cfg, installed, accounts_map, threshold)
     probe_warnings = [e for e in (inst_err, acct_err) if e]
 
+    if args.repo_path:
+        try:
+            repo_vis, visibility_source, visibility_detail = resolve_repo_visibility(args.repo_path, cfg)
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            return 2
+    elif args.repo:
+        repo_vis, visibility_source, visibility_detail = args.repo, "explicit_flag", "--repo flag"
+    else:
+        repo_vis, visibility_source, visibility_detail = (
+            "public", "default_public_legacy", "no --repo/--repo-path; legacy public default")
+    if args.repo == "public" and repo_vis != "public":
+        print(f"conflicting repo visibility: --repo public but --repo-path {args.repo_path} resolves to "
+              f"{repo_vis} ({visibility_source}: {visibility_detail})", file=sys.stderr)
+        return 2
+    repo_flag = args.repo or repo_vis
+
     if args.role or args.task_nature:
         try:
             profile, profile_source, role, tier, tier_source, warnings = resolve_routing_context(
-                cfg, args.profile, args.role, args.task_nature, args.cognitive_tier, args.repo
+                cfg, args.profile, args.role, args.task_nature, args.cognitive_tier, repo_vis
             )
-            candidates, skipped, canonical_role = resolve_candidates(cfg, plan_states, profile, role, args.repo)
+            candidates, skipped, canonical_role = resolve_candidates(cfg, plan_states, profile, role, repo_vis)
         except ValueError as e:
             print(str(e), file=sys.stderr)
             return 2
@@ -341,7 +444,9 @@ def main(argv=None):
             "cognitive_tier": tier,
             "cognitive_tier_source": tier_source,
             "task_nature": args.task_nature,
-            "repo": args.repo,
+            "repo": repo_flag,
+            "repo_visibility": repo_vis,
+            "visibility_source": visibility_source,
             "candidates": candidates,
             "skipped": skipped,
             "routing_warnings": warnings,
@@ -350,7 +455,7 @@ def main(argv=None):
         if args.as_json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
-            header = f"profile={profile or 'default'} role={canonical_role} repo={args.repo}"
+            header = f"profile={profile or 'default'} role={canonical_role} repo={repo_flag}"
             if tier is not None:
                 header += f" cognitive_tier={tier}({tier_source})"
             if args.task_nature:
