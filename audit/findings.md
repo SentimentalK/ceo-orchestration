@@ -200,6 +200,17 @@
 - 证据：无独立报告；规则文本、agent-fleet 路由策略与派发记录核对。
 - 处置：`v1.6` 引入与可见性正交的第二个轴"认知档"（`brain` / `hands`，判据：开工前能否写出验收命令）。agent-fleet `tools/probe.py` 新增 `--cognitive-tier`、`--task-nature` 与 `profile_matrix`（public×hands→lite、private×hands→pro、任意×brain→brain；brain 不回退低成本档、无候选即失败；不传新 flag 时行为不变），`tools/model_pool.py` 透传这两个 flag 并在本地 `models.json` 回退路径上按同一矩阵解析。`roles/conductor.md` C1.11 / C3.9 / C3.10 / C4.3 与 `roles/master.md` 适用范围 2、额度 2、R3.5、R4.4、R4.8 写入认知档选型与 Brain→Hands 两段交接；不再默认 `--profile pro`。
 
+## 2026-12-12 观察：v1.6 运行审计与机械门禁缺口（多方审计）
+
+配置：规则版本 `v1.6`；审计窗口 33 个派发，含跨机远程派发；公开仓库不记录主机与私有仓库明细。
+
+### F-026 审计漏掉远程派发，隐私与合入门禁靠人判断
+
+- 预期：`audit.py` 覆盖窗口内全部派发；隐私、合并前 Review、M 票分层和 worktree 清理都能机械判定。
+- 观察：48.5% 的派发走远程链路，只落在 `remote_dispatches`，`audit.py` 只读数本地 `dispatch_contexts`，近半数派发与 token 不进 summary；`model_pool.py` 在省略 `--repo` 时总把默认 `--repo public` 传给 agent-fleet probe，未按目标仓库实际可见性判断；目标仓库没有 GitHub Actions workflow 时 `verify.py` 把 CI 一律判失败。33 个派发中，独立 Review 以 `$0.04-$0.07` 的代价发现 1 个 P1 和 13 个 P2，未 Review 的返工约 26.6 分钟；同时看到一张 M 票上有 3 个以上 `depth=1` 派发且没有 Master 层，以及合并早于独立 Review 的情况。
+- 证据：多方审计报告与 `audit.py` 窗口输出，运行在本机，不进 git。
+- 处置：`v1.7` 让 `audit.py` 合入 `remote_dispatches` 并新增 `privacy_violation`、`merge_before_review`、`flat_m_task`、`leftover_worktree` 四个机械 flag；新增 `tools/merge_gate.py` 合入门禁；`model_pool.py` 透传 `--repo-path` 并在本地路径按仓库可见性失败关闭；`verify.py` 对无 workflow 的仓库报 `ci: not_configured`，`--require-ci` 才失败。
+
 ## 待验证
 
 还没有数据的问题。有了数据就写成一条发现，并从这里删掉。

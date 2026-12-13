@@ -91,21 +91,21 @@ description: >-
 9. 每张票（或每一波）在 Spec 的范围段写明认知档。认知档与仓库可见性正交：可见性只管哪些订阅有资格碰这个仓库，认知档管用哪一类模型。判据是开工前能不能写出验收命令。
    - 大脑档（`brain`）：写不出验收命令的 0→1 工作——开放式调研与假设框定、产品 / 交互 / 信息架构设计、没有现成轮子的架构取舍、只拿到高层目标的 Master。用前沿模型，Spec 只给目标、guardrails 和判据。
    - 手脚档（`hands`）：蓝图已冻结、能写出验收命令的执行——照蓝图写代码和测试、对着明确的失败信号排障、打包与 CI、机械检索与采集、常规独立 Review。用低成本模型；Spec 要收紧一级：写明冻结蓝图的位置、可写路径、接口与数据契约、逐条验收命令和不做什么。写不到这一级说明还不该进手脚档。
-10. 新项目或探索性的票走两段交接。第一段大脑档产出设计蓝图或调研决策：选定方案与理由、否掉的候选、接口与数据契约、验收命令、不做什么，写进目标仓库 `progress/` 或决策记录；需要用户判断的先交给用户（C1.5）。蓝图经 Conductor 审过并冻结后，第二段才开手脚档的票或波次，按蓝图低成本执行。手脚段发现蓝图不成立时停下，回到第一段改蓝图，不在执行段里边做边改设计。
+10. 新项目或探索性的票走两段交接。第一段大脑档产出设计蓝图或调研决策：选定方案与理由、否掉的候选、接口与数据契约、验收命令、不做什么，写进目标仓库 `progress/` 或决策记录；需要用户判断的先交给用户（C1.5）。蓝图经 Conductor 审过并冻结后，第二段才开手脚档的票或波次，按蓝图低成本执行。手脚段发现蓝图不成立时停下，回到第一段改蓝图，不在执行段里边做边改设计。冻结蓝图前写三条最可能的失败模式，每条一句：触发条件、最早可见信号、退到哪一步；写不出三条不冻结。
 
 ## C4 Orca
 
 1. 命令和已知的坑见 `references/orca.md`。
 2. 一个项目一个 Run。`run-create` 时填 `--objective`，带上本目录 `VERSION` 文件的版本号，写明"Conductor run for <项目>（rules=<版本>）：一张 Ticket 一个 Master"。
-3. 启动 Master：`orchestration worker-start --run <run> --spec "<Spec>" --worktree current --json`。派发前运行 `tools/model_pool.py --role Master --repo <public|private> --cognitive-tier <brain|hands>` 核对本机当前已装 CLI 与可用额度；认知档按 C3.9 定，工具按可见性 × 认知档推出 profile，也可以用 `--task-nature <任务性质>` 让工具同时推出角色与认知档；用户指定了 profile 时加 `--profile`，它覆盖推断。按返回顺序选型，并在 Spec 里写明本票的认知档与 profile。大脑档没有可用候选时不降到手脚档：等额度恢复，或交给用户决定。Spec 写成文件并留着以便复查；派发前 `tools/spec_check.py master <文件>` 通过。
+3. 启动 Master：`orchestration worker-start --run <run> --spec "<Spec>" --worktree <new-child|current> --json`。派发前运行 `tools/model_pool.py --role Master --repo-path <目标仓库> --cognitive-tier <brain|hands>` 核对本机当前已装 CLI 与可用额度；认知档按 C3.9 定，工具按可见性 × 认知档推出 profile，也可以用 `--task-nature <任务性质>` 让工具同时推出角色与认知档；用户指定了 profile 时加 `--profile`，它覆盖推断。按返回顺序选型，并在 Spec 里写明本票的认知档与 profile。大脑档没有可用候选时不降到手脚档：等额度恢复，或交给用户决定。Spec 写成文件并留着以便复查；派发前 `tools/spec_check.py master <文件>` 通过。选 `--worktree`：外部 bot 为这个 Conductor 新开工作区时用 `new-child`；Conductor 已在目标仓库的工作区里运行时用 `current`。
 4. 依赖 git 外数据（权重、语料、输出目录）的 Master 跑在主工作区，同一时间只有一个 Master，避免共享 git index 冲突。
 5. 等待用后台 `check --run <run> --wait --types "worker_done,escalation,question" --timeout-ms 1500000 --json`。一个 Run 同时只允许一个 waiter；被 `waiter_exists` 拒绝说明旧 waiter 还在，不是故障。
 6. 超时和空结果是检查点。每次超时后重挂 waiter，按 `references/resilience.md` 第 2 条看一遍，向用户一句话汇报进度。
 7. 心跳批次只 ack，不回复。手工 `check` 后用 `--ack <deliveryId>` 确认；ack 后确认 waiter 仍在，不在就重挂。
 8. liveness 为 `unverifiable` / `stale_status` 时按缺席处理：核实 Master 进程和终端是否存活，存活就继续等。不 stop、不 retry、不 release。
 9. Master 提问（`question`）时用 `reply --id <msgId>` 回答。设计检查点的提问按 C3.7 审后回复；其余提问只给边界和环境事实。回复后重挂 waiter。
-10. 只在 `worker_done` 经 C5 核验后 `worker-release --dispatch <ctx>`。每张票关闭时确认它的 Master 与非用户接管的 Worker 终端都已释放、已合并的临时 worktree 已清理；结束前 `worker-list` 核对无遗留（用户主动接管的除外）。
-11. 分支由 Master 合并进目标分支。并行的票互相冲突时，让后合并的那个 Master 解；Conductor 不动手。
+10. 只在 `worker_done` 经 C5 核验后 `worker-release --dispatch <ctx>`。每张票关闭时确认它的 Master 与非用户接管的 Worker 终端都已释放、已合并的临时 worktree 已清理；结束前 `worker-list` 核对无遗留（用户主动接管的除外）。为一张票新开的 child worktree 在该票关闭时用 `orca worktree rm --worktree <selector> --delete-branch` 删除，不等到会话结束。
+11. 分支由 Master 合并进目标分支。并行的票互相冲突时，让后合并的那个 Master 解；Conductor 不动手。合入目标分支前必须有独立只读 Review 的 `PASS` 或 `PASS_WITH_P2`（0 P0/P1），Review dispatch 不得与实现 dispatch 相同；合并前跑 `python3 tools/merge_gate.py --repo-path <目标仓库> --base <main|master> --test-cmd '<验收命令>' --impl-dispatch <id> --review-dispatch <id> --tier <s|m|l>`，非零不合并。
 
 ## C5 核验写回
 
@@ -141,7 +141,7 @@ description: >-
 8. 每个大节点结束时，以及用户要求"从头捋一遍"时，按时间线给：起点决定 → 每张票做了什么、结论一句话 → 现在的结论 → 没验证的是什么。
 9. 不替用户做方向决定；给建议时说明理由，列出不同选择的代价。
 10. 没有结束的事不说成结束：CI 还在跑、新 session 还没接上、合并还没推，都照实写。
-11. 交付收口汇报须自带可供用户或上层 Chief Of Staff 直接核验、无需读代码的素材：用平实语言说明目标、交付物及方案如何满足目标，并附客观证据（涉及 UI、网页或图表时必附真实截图文件路径；后端 / CLI / 策略改动附真实命令输出与独立 Review 结论），最后列明遗留风险与下一步。
+11. 交付收口汇报须自带可供用户或上层 Chief Of Staff 直接核验、无需读代码的素材：用平实语言说明目标、交付物及方案如何满足目标，并附客观证据（涉及 UI、网页或图表时必附真实截图文件路径；后端 / CLI / 策略改动附真实命令输出与独立 Review 结论），最后列明遗留风险与下一步。Bot 派发的项目由 Conductor 对交付正确性与证据负责：代码、测试、运行期能力上的部署、适用时的界面截图、child worktree 清理都由 Conductor 完成；worker_done 前把 5 段式交付汇报（以 `## 交付汇报` 开头，含完整可点击的 GitHub commit / PR / tag URL）和界面截图写到主仓库 `.runtime/deliveries/item-<n>/`，并在 worker_done 里给出路径。Chief Of Staff 只核对契约完整（独立 Review 结论、完整 GitHub URL、适用时的截图、child worktree 已清理）后发布到 Orca Item 与 Fleet Board；缺项退回 Conductor，不替它做 QA 或运维。
 
 ## C8 结束
 
