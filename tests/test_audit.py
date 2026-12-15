@@ -862,6 +862,53 @@ class PolicySSOTTests(unittest.TestCase):
             ("public", "name:PublicRepo"),
         )
 
+    def test_classify_repo_does_not_union_distinct_targets_by_leaf(self):
+        repos = write_fixture(
+            self.root / "leaf-repos.local.yaml",
+            "\n".join([
+                "repos:",
+                "  \"name:PublicRepo\":",
+                "    visibility: public",
+                "  \"name:PrivateRepo\":",
+                "    visibility: private",
+                "",
+            ]),
+        )
+        models = write_fixture(self.root / "leaf-models.yaml", "plans: {}\n")
+        policy = audit.load_policy(repos, models,
+                                   visibility_cache_path=self.root / "leaf-cache.json")
+        public_leaf = "/x/codes/PublicRepo/a.txt"
+        private_leaf = "/x/codes/PrivateRepo/a.txt"
+        result = audit.classify_repo([public_leaf, private_leaf], policy)
+        self.assertEqual(result[0], "confidential_private")
+        self.assertIn("PrivateRepo", result[1])
+        reversed_result = audit.classify_repo([private_leaf, public_leaf], policy)
+        self.assertEqual(reversed_result[0], "confidential_private")
+        self.assertIn("PrivateRepo", reversed_result[1])
+        src_result = audit.classify_repo(
+            ["/x/codes/PublicRepo/src/app.py", "/x/codes/PrivateRepo/src/app.py"], policy)
+        self.assertEqual(src_result[0], "confidential_private")
+        self.assertIn("PrivateRepo", src_result[1])
+
+    def test_malformed_plan_containers_fail_closed(self):
+        repos = write_fixture(self.root / "bad-container-repos.local.yaml", "repos: {}\n")
+        for filename, content in (
+            ("bad-plans-scalar.yaml", "plans: 5\n"),
+            ("bad-plans-entry.yaml", "plans:\n  Bad: 5\n"),
+        ):
+            models = write_fixture(self.root / filename, content)
+            policy = audit.load_policy(
+                repos, models, visibility_cache_path=self.root / "bad-container-cache.json")
+            self.assertEqual(policy["public_models"], set(), filename)
+            self.assertEqual(policy["public_agents"], set(), filename)
+            self.assertEqual(policy["all_repo_models"], set(), filename)
+            self.assertEqual(policy["policy_status"]["models_policy"], "parse_error", filename)
+            errors = audit._policy_load_error_flags(policy)
+            self.assertEqual(len(errors), 1, filename)
+            self.assertEqual(errors[0]["kind"], "policy_load_error")
+            self.assertEqual(errors[0]["severity"], "P1")
+            self.assertEqual(errors[0]["policy"], "models_policy")
+
     def test_malformed_plan_models_scalar_fails_closed(self):
         repos = write_fixture(self.root / "bad-plan-repos.local.yaml", "repos: {}\n")
         models = write_fixture(
@@ -1159,6 +1206,14 @@ class BotAuditTests(unittest.TestCase):
                 {"type": "toolCall", "name": "bash",
                  "arguments": {"command": "orca bot item done --id 4"}}]),
         ])
+        self.omp_file("omp-read-mentions-sync.jsonl", [
+            ("2026-01-01T00:00:01Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": "orca bot item done --id 5"}}]),
+            ("2026-01-01T00:00:02Z", "all-1", [
+                {"type": "toolCall", "name": "read",
+                 "arguments": {"path": str(self.root / "docs" / "sync-board.md")}}]),
+        ])
         findings, _ = self.scan()
         missing = {item["session_id"]: item for item in findings
                    if item["kind"] == "bot_missing_delivery_sync"}
@@ -1171,6 +1226,9 @@ class BotAuditTests(unittest.TestCase):
         self.assertNotIn("--id 3", missing["omp-done-after-sync"]["snippet"])
         self.assertTrue(all("--id 3" not in sample
                             for sample in missing["omp-done-after-sync"]["samples"]))
+        self.assertIn("omp-read-mentions-sync", missing)
+        self.assertEqual(missing["omp-read-mentions-sync"]["count"], 1)
+        self.assertIn("--id 5", missing["omp-read-mentions-sync"]["snippet"])
 
     def test_bot_missing_delivery_sync_is_heuristic(self):
         self.omp_file("omp-nosync.jsonl", [

@@ -615,11 +615,16 @@ def _read_policy_yaml(path, label, statuses):
 
 def _extract_plans(cfg, public_models, public_agents, all_repo_models):
     plans = cfg.get("plans") if isinstance(cfg, dict) else None
-    iterable = plans.values() if isinstance(plans, dict) else plans if isinstance(plans, list) else ()
+    if plans is None:
+        iterable = ()
+    elif not isinstance(plans, dict):
+        return False
+    else:
+        if any(not isinstance(plan, dict) for plan in plans.values()):
+            return False
+        iterable = plans.values()
     found_public_models, found_public_agents, found_all_models = set(), set(), set()
     for plan in iterable:
-        if not isinstance(plan, dict):
-            continue
         models = plan.get("models")
         if models is not None and not isinstance(models, list):
             return False
@@ -1123,25 +1128,6 @@ def _classify_alias_set(targets, policy, codes_dir=None, allow_gh=False, gh_memo
     return "unknown", None
 
 
-def _repo_target_signature(target):
-    raw = str(target).strip()
-    slug = _repo_slug_or_none(raw)
-    if slug:
-        return {slug, slug.rsplit("/", 1)[1]}
-    _, _, names, slugs, token_slugs, url_slugs = _collect_repo_candidates([raw])
-    signature = set()
-    for name in names:
-        lowered = str(name).strip().lower()
-        if lowered and lowered not in ("codes", "workspaces", "orca"):
-            signature.add(lowered)
-    for item in slugs | token_slugs | url_slugs:
-        lowered = str(item).strip().lower()
-        if lowered:
-            signature.add(lowered)
-            signature.add(lowered.rsplit("/", 1)[1])
-    return signature
-
-
 def classify_repo(targets, policy, codes_dir=None, allow_gh=False, gh_memo=None,
                   explicit_repos=None):
     raw_targets = [targets] if isinstance(targets, str) else [
@@ -1149,41 +1135,11 @@ def classify_repo(targets, policy, codes_dir=None, allow_gh=False, gh_memo=None,
     if not raw_targets:
         return _classify_alias_set([], policy, codes_dir=codes_dir, allow_gh=allow_gh,
                                    gh_memo=gh_memo, explicit_repos=explicit_repos)
-    if len(raw_targets) == 1:
-        return _classify_alias_set(raw_targets, policy, codes_dir=codes_dir,
-                                   allow_gh=allow_gh, gh_memo=gh_memo,
-                                   explicit_repos=explicit_repos)
-    parent = list(range(len(raw_targets)))
-
-    def find(index):
-        while parent[index] != index:
-            parent[index] = parent[parent[index]]
-            index = parent[index]
-        return index
-
-    def union(left, right):
-        left_root, right_root = find(left), find(right)
-        if left_root != right_root:
-            parent[right_root] = left_root
-
-    slugs = [_repo_slug_or_none(target) for target in raw_targets]
-    signatures = [_repo_target_signature(target) for target in raw_targets]
-    for left in range(len(raw_targets)):
-        for right in range(left + 1, len(raw_targets)):
-            if slugs[left] and slugs[right]:
-                if slugs[left].lower() == slugs[right].lower():
-                    union(left, right)
-                continue
-            if signatures[left] & signatures[right]:
-                union(left, right)
-    groups = defaultdict(list)
-    for index, target in enumerate(raw_targets):
-        groups[find(index)].append(target)
     rank = {"confidential_private": 3, "unknown": 2, "exempt_private": 1, "public": 0}
     results = [
-        _classify_alias_set(group, policy, codes_dir=codes_dir, allow_gh=allow_gh,
+        _classify_alias_set([target], policy, codes_dir=codes_dir, allow_gh=allow_gh,
                             gh_memo=gh_memo, explicit_repos=explicit_repos)
-        for group in groups.values()
+        for target in raw_targets
     ]
     return max(results, key=lambda result: rank.get(result[0], -1))
 
@@ -2186,7 +2142,7 @@ def _scan_bot_sessions(session_dirs=None, since=0.0, until=float("inf"), policy=
                 if "sync-board" in lowered or "sync_board" in lowered:
                     if last_sync_ts is None or event["ts"] > last_sync_ts:
                         last_sync_ts = event["ts"]
-            elif event["kind"] != "write":
+            elif event["kind"] == "eval":
                 hay = event.get("search_text") or ""
                 if "sync-board" in hay.lower() or "sync_board" in hay.lower():
                     if last_sync_ts is None or event["ts"] > last_sync_ts:
