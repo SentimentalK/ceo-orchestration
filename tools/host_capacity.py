@@ -77,6 +77,20 @@ def probe_victoriametrics(vm_url, host_name):
     io_psi = first_val(vm_query(vm_url, f'{{__name__="system.pressure.utilization",{sel},"system.pressure.resource"="io","system.pressure.type"="full"}}'))
     cpus = first_val(vm_query(vm_url, f'{{__name__="system.cpu.logical.count",{sel}}}'))
     agents = first_val(vm_query(vm_url, f'sum({{__name__="workload.count",{sel},"workload.kind"="agent","workload.state"="working"}})'))
+    gpu_util = first_val(vm_query(vm_url, f'max({{__name__="hw.gpu.utilization",{sel},"hw.gpu.task"="general"}})'))
+    if gpu_util is None:
+        gpu_util = first_val(vm_query(vm_url, f'max({{__name__="hw.gpu.utilization",{sel}}})'))
+    if gpu_util is not None:
+        if gpu_util > 1.0:
+            gpu_util /= 100.0
+        gpu_util = max(0.0, min(1.0, gpu_util))
+    gpu_mem_used = first_val(vm_query(vm_url, f'max({{__name__="hw.gpu.memory.usage",{sel}}})'))
+    gpu_mem_limit = first_val(vm_query(vm_url, f'max({{__name__="hw.gpu.memory.limit",{sel}}})'))
+    gpu_mem_util = (
+        round(gpu_mem_used / gpu_mem_limit, 4)
+        if gpu_mem_used is not None and gpu_mem_limit is not None and gpu_mem_limit > 0
+        else None
+    )
     return {
         "source": "host-telemetry",
         "vm_url": vm_url,
@@ -88,6 +102,10 @@ def probe_victoriametrics(vm_url, host_name):
         "psi_mem_full": round(mem_psi, 4) if mem_psi is not None else 0.0,
         "psi_io_full": round(io_psi, 4) if io_psi is not None else 0.0,
         "active_agents": int(agents) if agents is not None else None,
+        "gpu_utilization": round(gpu_util, 4) if gpu_util is not None else None,
+        "gpu_mem_utilization": gpu_mem_util,
+        "gpu_mem_used_gb": round(gpu_mem_used / (1024 ** 3), 2) if gpu_mem_used is not None else None,
+        "gpu_mem_total_gb": round(gpu_mem_limit / (1024 ** 3), 2) if gpu_mem_limit is not None else None,
     }
 
 
@@ -99,7 +117,11 @@ LIVE_CMD = (
     "    awk -v r=$r '{for(i=2;i<=NF;i++) if($i~/^avg10=/){sub(/^avg10=/,\"\",$i); print \"PSI_\"r\"_\"$1\"=\"$i}}' /proc/pressure/$r; "
     "  fi; "
     "done; "
-    "echo BUILDS=$(pgrep -c -f '(^|/)(cargo|rustc|cc1|cc1plus|ld|lld)( |$)' 2>/dev/null || true)"
+    "echo BUILDS=$(pgrep -c -f '(^|/)(cargo|rustc|cc1|cc1plus|ld|lld)( |$)' 2>/dev/null || true); "
+    "if command -v nvidia-smi >/dev/null 2>&1; then "
+    "  nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null"
+    " | head -n 1 | awk -F',' '{gsub(/ /,\"\"); if(NF>=3) print \"GPU_UTIL=\"$1\"\\nGPU_MEM_USED_MB=\"$2\"\\nGPU_MEM_TOTAL_MB=\"$3}'; "
+    "fi"
 )
 
 
@@ -125,14 +147,37 @@ def probe_live(host):
             k, v = line.split("=", 1)
             kv[k.strip()] = v.strip()
 
-    mem_avail_kb = float(kv.get("MemAvailable", 0))
-    mem_total_kb = float(kv.get("MemTotal", 0))
+    mem_avail_kb = float(str(kv.get("MemAvailable", 0)).split()[0])
+    mem_total_kb = float(str(kv.get("MemTotal", 0)).split()[0])
     # /proc/pressure avg10 is 0..100 percentage; normalize to 0..1 fraction
     psi_cpu = float(kv.get("PSI_cpu_some", 0.0)) / 100.0
     psi_mem = float(kv.get("PSI_memory_full", 0.0)) / 100.0
     psi_io = float(kv.get("PSI_io_full", 0.0)) / 100.0
     cpus = int(kv.get("CPUS", 0)) or None
     builds = int(kv.get("BUILDS", 0))
+    gpu_util = None
+    if "GPU_UTIL" in kv:
+        try:
+            gpu_util = max(0.0, min(1.0, float(kv["GPU_UTIL"]) / 100.0))
+        except ValueError:
+            gpu_util = None
+    gpu_mem_used_mb = None
+    if "GPU_MEM_USED_MB" in kv:
+        try:
+            gpu_mem_used_mb = float(kv["GPU_MEM_USED_MB"])
+        except ValueError:
+            gpu_mem_used_mb = None
+    gpu_mem_total_mb = None
+    if "GPU_MEM_TOTAL_MB" in kv:
+        try:
+            gpu_mem_total_mb = float(kv["GPU_MEM_TOTAL_MB"])
+        except ValueError:
+            gpu_mem_total_mb = None
+    gpu_mem_util = (
+        round(gpu_mem_used_mb / gpu_mem_total_mb, 4)
+        if gpu_mem_used_mb is not None and gpu_mem_total_mb is not None and gpu_mem_total_mb > 0
+        else None
+    )
     return {
         "source": "live-probe",
         "host": host,
@@ -143,17 +188,62 @@ def probe_live(host):
         "psi_mem_full": round(psi_mem, 4),
         "psi_io_full": round(psi_io, 4),
         "active_builds": builds,
+        "gpu_utilization": round(gpu_util, 4) if gpu_util is not None else None,
+        "gpu_mem_utilization": gpu_mem_util,
+        "gpu_mem_used_gb": round(gpu_mem_used_mb / 1024.0, 2) if gpu_mem_used_mb is not None else None,
+        "gpu_mem_total_gb": round(gpu_mem_total_mb / 1024.0, 2) if gpu_mem_total_mb is not None else None,
     }, None
 
 
-def recommend_concurrency(info):
+def recommend_concurrency(
+    info,
+    *,
+    max_gpu_util=0.50,
+    severe_gpu_util=0.75,
+    max_gpu_mem=0.65,
+    severe_gpu_mem=0.85,
+):
     cpus = info.get("cpus") or 2
     avail = info.get("mem_avail_gb") or 0.0
     if cpus <= 4 or avail < 8.0:
-        return {"max_build_workers": 1, "cargo_build_jobs": max(1, min(2, cpus // 2))}
-    if cpus <= 8 or avail < 16.0:
-        return {"max_build_workers": 2, "cargo_build_jobs": max(2, cpus // 2)}
-    return {"max_build_workers": 3, "cargo_build_jobs": max(4, cpus // 2)}
+        base_workers = 1
+        base_jobs = max(1, min(2, cpus // 2))
+    elif cpus <= 8 or avail < 16.0:
+        base_workers = 2
+        base_jobs = max(2, cpus // 2)
+    else:
+        base_workers = 3
+        base_jobs = max(4, cpus // 2)
+
+    gpu_util = info.get("gpu_utilization")
+    gpu_mem_util = info.get("gpu_mem_utilization")
+    if (gpu_util is not None and gpu_util >= severe_gpu_util) or (
+        gpu_mem_util is not None and gpu_mem_util >= severe_gpu_mem
+    ):
+        return {
+            "max_build_workers": 0,
+            "cargo_build_jobs": 1,
+            "gpu_throttled": True,
+            "gpu_throttle_level": "severe",
+            "prefer_remote": True,
+        }
+    if (gpu_util is not None and gpu_util >= max_gpu_util) or (
+        gpu_mem_util is not None and gpu_mem_util >= max_gpu_mem
+    ):
+        return {
+            "max_build_workers": min(1, base_workers),
+            "cargo_build_jobs": max(1, min(2, base_jobs // 2)),
+            "gpu_throttled": True,
+            "gpu_throttle_level": "moderate",
+            "prefer_remote": True,
+        }
+    return {
+        "max_build_workers": base_workers,
+        "cargo_build_jobs": base_jobs,
+        "gpu_throttled": False,
+        "gpu_throttle_level": "none",
+        "prefer_remote": False,
+    }
 
 
 def main():
@@ -165,6 +255,10 @@ def main():
     p.add_argument("--max-psi-mem", type=float, default=0.15, help="Max memory full PSI (0..1)")
     p.add_argument("--max-psi-io", type=float, default=0.25, help="Max IO full PSI (0..1)")
     p.add_argument("--max-builds", type=int, default=2, help="Max concurrent compiler/build processes (live-probe)")
+    p.add_argument("--max-gpu-util", type=float, default=0.50, help="Max GPU utilization (0..1) before throttling")
+    p.add_argument("--severe-gpu-util", type=float, default=0.75, help="GPU utilization (0..1) that blocks local heavy builds")
+    p.add_argument("--max-gpu-mem", type=float, default=0.65, help="Max GPU memory utilization (0..1) before throttling")
+    p.add_argument("--severe-gpu-mem", type=float, default=0.85, help="GPU memory utilization (0..1) that blocks local heavy builds")
     p.add_argument("--json", action="store_true", help="Output JSON")
     args = p.parse_args()
 
@@ -199,9 +293,28 @@ def main():
     if (info.get("active_builds") or 0) >= args.max_builds:
         reasons.append(f"active_builds={info['active_builds']} >= {args.max_builds}")
 
-    rec = recommend_concurrency(info)
+    rec = recommend_concurrency(
+        info,
+        max_gpu_util=args.max_gpu_util,
+        severe_gpu_util=args.severe_gpu_util,
+        max_gpu_mem=args.max_gpu_mem,
+        severe_gpu_mem=args.severe_gpu_mem,
+    )
+    if rec["gpu_throttle_level"] == "severe":
+        gpu_util = info.get("gpu_utilization")
+        gpu_mem = info.get("gpu_mem_utilization")
+        util_s = f"{gpu_util:.2f}" if gpu_util is not None else "n/a"
+        mem_s = f"{gpu_mem:.2f}" if gpu_mem is not None else "n/a"
+        reasons.append(f"gpu_gaming_load(util={util_s}, mem={mem_s})")
     ok = len(reasons) == 0
-    result = {"ok": ok, **info, "recommended": rec, "reasons": reasons}
+    result = {
+        "ok": ok,
+        **info,
+        "gpu_throttled": rec["gpu_throttled"],
+        "prefer_remote": rec["prefer_remote"],
+        "recommended": rec,
+        "reasons": reasons,
+    }
     if vm_note:
         result["note"] = vm_note
 
@@ -209,11 +322,19 @@ def main():
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         status = "OK" if ok else "BUSY"
+        gpu_part = ""
+        gpu_util = info.get("gpu_utilization")
+        gpu_mem = info.get("gpu_mem_utilization")
+        if gpu_util is not None or gpu_mem is not None:
+            gu = f"{gpu_util * 100:.0f}%" if gpu_util is not None else "n/a"
+            gm = f"{gpu_mem * 100:.0f}%" if gpu_mem is not None else "n/a"
+            gpu_part = f" gpu={gu}/{gm} throttled={rec['gpu_throttle_level']} prefer_remote={str(rec['prefer_remote']).lower()}"
         print(
             f"{status} host={info['host']} source={info['source']} "
             f"cpus={info.get('cpus')} mem_avail={info.get('mem_avail_gb')}/{info.get('mem_total_gb')}GiB "
             f"psi(cpu/mem/io)={info['psi_cpu_some']:.2f}/{info['psi_mem_full']:.2f}/{info['psi_io_full']:.2f} "
             f"rec(max_workers={rec['max_build_workers']},CARGO_BUILD_JOBS={rec['cargo_build_jobs']})"
+            f"{gpu_part}"
         )
         if vm_note:
             print(f"note: {vm_note}")
