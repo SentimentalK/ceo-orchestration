@@ -16,15 +16,21 @@
 `tools/` 里的检查可以对历史重放，得到不靠判断的遵守率：`tools/ticket_check.py` 逐个跑窗口内归档的票，`tools/spec_check.py` 逐个跑从 transcript 首条消息里取出的 Spec。
 
 ```bash
-python3 audit/audit.py --since <commit|ISO 时间> [--until <commit|ISO 时间>] > <scratch>/audit.json
+python3 audit/audit.py --since <commit|ISO 时间|7d> [--until <commit|ISO 时间|24h>] \
+  [--repos-policy PATH] [--models-policy PATH] [--visibility-cache PATH] \
+  [--codes-dir PATH] [--no-gh] [--bot-sessions-dir PATH]... \
+  [--alert-only | --summary-markdown] [--fail-on-red] > <scratch>/audit.json
 ```
 
-只读，几秒。输出一个 JSON，先只看 `window`、`summary`、`flags`，不要整份读入。
+只读，几秒。输出一个 JSON，先只看 `window`、`summary`、`flags`，不要整份读入。`--since` / `--until` 接受 `7d`、`24h`、`1w` 这类相对时长。`--alert-only` 在无 P0/P1 时完全静默并退出 0，有红灯时输出 Markdown 告警并退出 2；`--summary-markdown` 始终输出 Markdown 摘要（绿灯为 `GREEN (0 P0, 0 P1)`）；`--fail-on-red` 在 JSON 或 Markdown 模式下有 P0/P1 时退出 2。
+
+隐私政策默认取 `$AGENT_FLEET_DIR`（未设时 `~/codes/agent-fleet`）下的 `policy/repos.local.yaml`、`policy/models.yaml` 与 `.runtime/repo-visibility-cache.json`，也可用 `--repos-policy` / `--models-policy` / `--visibility-cache` 覆盖；`--codes-dir` 用于从本地仓库 origin 补全 GitHub slug；`--no-gh` 关闭只读 `gh repo view` 回退。缺失或损坏的 YAML 按 fail-closed 处理，不豁免私有仓。`--bot-sessions-dir` 可重复，传入时只扫描这些目录的 `*.jsonl`（离线）；不传时默认发现 Bot 的 omp 会话与 agy transcript。
 
 | 字段 | 内容 |
 | --- | --- |
-| `summary` | 派发数（按角色 / 状态 / agent+模型）、重试数、消息数（heartbeat、question、worker_done…）、token（按角色、按 agent+模型）、无 transcript 数、未释放终端数 |
-| `flags` | 机械可判的问题：`depth>=3`（Worker 再派发）、`heartbeat_too_frequent`（Master 心跳中位间隔 < 30 分钟，master R12.1）、`failed`、`terminal_not_released` |
+| `summary` | 派发数（按角色 / 状态 / agent+模型）、重试数、消息数、token、无 transcript 数、未释放终端数；`flags_by_severity`、`red_flags`（P0+P1）、`bot_sessions_scanned` |
+| `flags` | 机械可判的问题，均带 `severity`：P0 `privacy_violation` / `bot_privacy_violation`，P1 `depth>=3` / `merge_before_review` / `bot_hands_on_bypass`，P2 其余（`heartbeat_too_frequent`、`failed`、`flat_m_task`、`leftover_worktree`、`bot_missing_delivery_sync` 等） |
+| `bot_sessions` | Bot 会话审计发现：`bot_privacy_violation`（public-only 模型访问机密仓，P0）、`bot_hands_on_bypass`（直接改产品仓文件或执行部署/基础设施命令，P1）、`bot_missing_delivery_sync`（`bot item done` 后未 `sync-board`，P2，`heuristic: true`）；`snippet` 已脱敏 |
 | `conductor_sessions` | Conductor 的会话路径（Claude 或 omp）、模型、token（整个会话，可能含窗口外工作） |
 | `dispatches` | 每个 Master / Worker：标题、agent、请求 / 生效 / 实际看到的模型、状态、耗时、心跳、提问数、transcript 路径、token |
 

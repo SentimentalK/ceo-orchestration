@@ -6,6 +6,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -173,6 +174,9 @@ class RemoteDispatchTests(AuditFixture):
                 mock.patch.object(audit, "CLAUDE_DIR", empty), \
                 mock.patch.object(audit, "OMP_DIR", empty), \
                 mock.patch.object(audit, "CURSOR_DIR", empty), \
+                mock.patch.object(audit, "AGY_DIR", empty), \
+                mock.patch.object(audit, "HOME", empty), \
+                mock.patch.dict(os.environ, {"AGENT_FLEET_DIR": str(empty)}), \
                 mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out):
             audit.main()
         payload = json.loads(out.getvalue())
@@ -411,6 +415,691 @@ class PrivacyViolationTests(unittest.TestCase):
             [self.item("ctx_1", repo="name:plain")], None)
         self.assertEqual(flags, [])
         self.assertEqual(unverified, 0)
+
+
+def write_fixture(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+class PolicySSOTTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def make_policy(self, repos_yaml, models_yaml, cache=None, legacy=None):
+        repos = write_fixture(self.root / "repos.local.yaml", repos_yaml)
+        models = write_fixture(self.root / "models.yaml", models_yaml)
+        cache_path = self.root / "visibility-cache.json"
+        if cache is not None:
+            write_fixture(cache_path, json.dumps(cache))
+        return audit.load_policy(
+            repos_policy_path=repos,
+            models_policy_path=models,
+            legacy_models_cfg=legacy,
+            visibility_cache_path=cache_path,
+        )
+
+    def test_load_policy_merges_yaml_legacy_and_visibility_cache(self):
+        policy = self.make_policy(
+            "\n".join([
+                "repos:",
+                "  acme/PublicRepo:",
+                "    visibility: public",
+                "  acme/ExemptPrivate:",
+                "    visibility: private",
+                "    allow_public_models: true",
+                "  acme/PrivateRepo:",
+                "    visibility: private",
+                "",
+            ]),
+            "\n".join([
+                "plans:",
+                "  Cheap:",
+                "    agent: cheap",
+                "    allowed_repos: public_only",
+                "    models:",
+                "      - id: cheap-yaml",
+                "  All:",
+                "    agent: pro",
+                "    allowed_repos: all",
+                "    models:",
+                "      - id: all-yaml",
+                "",
+            ]),
+            cache={
+                "acme/CachePrivate": {"is_private": True},
+                "acme/CachePublic": False,
+            },
+            legacy={
+                "plans": {
+                    "Legacy": {"agent": "legacy", "allowed_repos": "public_only",
+                               "models": [{"id": "cheap-legacy"}]},
+                    "LegacyAll": {"allowed_repos": "all",
+                                  "models": [{"id": "all-legacy"}]},
+                },
+                "repos": {
+                    "acme/LegacyPrivate": {"visibility": "private", "allow_public_models": True},
+                    "acme/PrivateRepo": {"visibility": "public"},
+                },
+            },
+        )
+        self.assertEqual(policy["public_models"], {"cheap-yaml", "cheap-legacy"})
+        self.assertEqual(policy["all_repo_models"], {"all-yaml", "all-legacy"})
+        self.assertEqual(policy["public_agents"], {"cheap", "legacy"})
+        self.assertEqual(policy["repos"]["acme/PrivateRepo"]["visibility"], "private")
+        self.assertTrue(policy["repos"]["acme/LegacyPrivate"]["allow_public_models"])
+        self.assertEqual(policy["visibility_cache"],
+                         {"acme/cacheprivate": True, "acme/cachepublic": False})
+        self.assertEqual(policy["policy_status"]["repos_policy"], "ok")
+        self.assertEqual(policy["policy_status"]["models_policy"], "ok")
+        self.assertEqual(policy["policy_status"]["visibility_cache"], "ok")
+
+    def test_missing_or_corrupt_repos_policy_fails_closed(self):
+        models_yaml = "\n".join([
+            "plans:",
+            "  Cheap:",
+            "    allowed_repos: public_only",
+            "    models:",
+            "      - id: cheap-1",
+            "",
+        ])
+        missing = self.root / "missing-repos.yaml"
+        models = write_fixture(self.root / "models.yaml", models_yaml)
+        missing_cache = self.root / "missing-cache.json"
+        policy = audit.load_policy(
+            repos_policy_path=missing,
+            models_policy_path=models,
+            legacy_models_cfg=None,
+            visibility_cache_path=missing_cache,
+        )
+        self.assertEqual(policy["repos"], {})
+        self.assertEqual(policy["policy_status"]["repos_policy"], "missing")
+        self.assertEqual(audit.classify_repo(["name:PrivateNotes"], policy), ("unknown", None))
+
+        corrupt = write_fixture(self.root / "repos.local.yaml", "repos: [broken\n")
+        policy = audit.load_policy(
+            repos_policy_path=corrupt,
+            models_policy_path=models,
+            legacy_models_cfg=None,
+            visibility_cache_path=missing_cache,
+        )
+        self.assertEqual(policy["repos"], {})
+        self.assertEqual(policy["policy_status"]["repos_policy"], "parse_error")
+        self.assertEqual(audit.classify_repo(["name:PrivateNotes"], policy), ("unknown", None))
+
+        flags, unverified = audit.flag_privacy_violation(
+            [{"dispatch_id": "ctx_1", "model_effective": "cheap-1", "model_requested": None,
+              "agent": "cheap", "start_options": {"repo": "name:PrivateNotes"},
+              "worktree_path": None}],
+            None, policy=policy)
+        self.assertEqual(flags, [])
+        self.assertEqual(unverified, 1)
+
+    def test_flag_privacy_violation_uses_policy_classification(self):
+        policy = self.make_policy(
+            "\n".join([
+                "repos:",
+                "  acme/PublicRepo:",
+                "    visibility: public",
+                "  acme/ExemptPrivate:",
+                "    visibility: private",
+                "    allow_public_models: true",
+                "  acme/PrivateRepo:",
+                "    visibility: private",
+                "",
+            ]),
+            "\n".join([
+                "plans:",
+                "  Cheap:",
+                "    agent: cheap",
+                "    allowed_repos: public_only",
+                "    models:",
+                "      - id: cheap-1",
+                "  All:",
+                "    agent: pro",
+                "    allowed_repos: all",
+                "    models:",
+                "      - id: all-1",
+                "",
+            ]),
+            cache={"acme/CachePrivate": {"is_private": True}},
+        )
+
+        def item(dispatch_id, model, repo):
+            return {"dispatch_id": dispatch_id, "model_effective": model, "model_requested": None,
+                    "agent": "cheap" if model == "cheap-1" else "pro",
+                    "start_options": {"repo": repo}, "worktree_path": None}
+
+        for repo, expected_flags, expected_unverified, expected_key in (
+            ("acme/PublicRepo", 0, 0, None),
+            ("acme/ExemptPrivate", 0, 0, None),
+            ("acme/PrivateRepo", 1, 0, "acme/PrivateRepo"),
+            ("acme/Unknown", 0, 1, None),
+            ("name:CachePrivate", 1, 0, "acme/cacheprivate"),
+        ):
+            flags, unverified = audit.flag_privacy_violation(
+                [item("ctx_1", "cheap-1", repo)], None, policy=policy)
+            self.assertEqual(len(flags), expected_flags, repo)
+            self.assertEqual(unverified, expected_unverified, repo)
+            if flags:
+                self.assertEqual(flags[0]["kind"], "privacy_violation")
+                self.assertEqual(flags[0]["severity"], "P0")
+                self.assertIn("cheap-1", flags[0]["detail"])
+                self.assertIn(expected_key, flags[0]["detail"])
+
+        flags, unverified = audit.flag_privacy_violation(
+            [item("ctx_2", "all-1", "acme/PrivateRepo"),
+             item("ctx_3", "opencode-go/deepseek-v4", "acme/PrivateRepo")],
+            None, policy=policy)
+        self.assertEqual(unverified, 0)
+        self.assertEqual([flag["dispatch_id"] for flag in flags], ["ctx_3"])
+        self.assertTrue(audit.is_public_only_model("opencode-go/deepseek-v4", None, policy))
+        self.assertTrue(audit.is_public_only_model(None, "cheap", policy))
+
+    def test_classify_repo_git_origin_and_gh_fallback_memoized(self):
+        codes_dir = self.root / "codes"
+        (codes_dir / "PrivateNotes" / ".git").mkdir(parents=True)
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == "git":
+                return mock.Mock(returncode=0, stdout="git@github.com:Acme/PrivateNotes.git\n", stderr="")
+            if cmd[0] == "gh":
+                return mock.Mock(returncode=0,
+                                 stdout=json.dumps({"isPrivate": False, "visibility": "public"}),
+                                 stderr="")
+            raise AssertionError(cmd)
+
+        policy = {
+            "public_models": {"cheap-1"},
+            "all_repo_models": set(),
+            "public_agents": {"cheap"},
+            "repos": {"acme/privatenotes": {"visibility": "private"}},
+            "visibility_cache": {},
+        }
+        with mock.patch.object(audit.subprocess, "run", side_effect=fake_run) as run:
+            self.assertEqual(
+                audit.classify_repo(["name:PrivateNotes"], policy, codes_dir=codes_dir),
+                ("confidential_private", "acme/privatenotes"),
+            )
+            self.assertNotIn("gh", [call.args[0][0] for call in run.call_args_list])
+
+        public_policy = {
+            "public_models": {"cheap-1"},
+            "all_repo_models": set(),
+            "public_agents": {"cheap"},
+            "repos": {},
+            "visibility_cache": {},
+        }
+        memo = {}
+        with mock.patch.object(audit.subprocess, "run", side_effect=fake_run) as run:
+            first = audit.classify_repo(["acme/GhostRepo"], public_policy,
+                                        allow_gh=True, gh_memo=memo)
+            second = audit.classify_repo(["acme/ghostrepo"], public_policy,
+                                         allow_gh=True, gh_memo=memo)
+            self.assertEqual(first, ("public", "acme/ghostrepo"))
+            self.assertEqual(second, ("public", "acme/ghostrepo"))
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0][0], "gh")
+            self.assertEqual(audit.classify_repo(["acme/GhostRepo"], public_policy,
+                                                 allow_gh=False), ("unknown", None))
+
+
+class BotAuditTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.sessions = self.root / "sessions"
+        self.sessions.mkdir()
+        self.empty = self.root / "empty"
+        self.empty.mkdir()
+        self.repos_path = write_fixture(
+            self.root / "repos.local.yaml",
+            "\n".join([
+                "repos:",
+                "  \"name:PrivateNotes\":",
+                "    visibility: private",
+                "  \"name:LifeOS\":",
+                "    visibility: private",
+                "  \"name:PublicRepo\":",
+                "    visibility: public",
+                "  \"name:ExemptPrivate\":",
+                "    visibility: private",
+                "    allow_public_models: true",
+                "  acme/CachePrivate:",
+                "    visibility: private",
+                "",
+            ]),
+        )
+        self.models_path = write_fixture(
+            self.root / "models.yaml",
+            "\n".join([
+                "plans:",
+                "  Cheap:",
+                "    agent: cheap",
+                "    allowed_repos: public_only",
+                "    models:",
+                "      - id: cheap-1",
+                "  All:",
+                "    agent: pro",
+                "    allowed_repos: all",
+                "    models:",
+                "      - id: all-1",
+                "",
+            ]),
+        )
+        self.cache_path = self.root / "cache.json"
+        self.policy = audit.load_policy(
+            self.repos_path, self.models_path, legacy_models_cfg=None,
+            visibility_cache_path=self.cache_path)
+        self.private_file = self.root / "codes" / "PrivateNotes" / "notes.txt"
+        self.private_file2 = self.root / "codes" / "PrivateNotes" / "more.txt"
+        self.public_file = self.root / "codes" / "PublicRepo" / "public.txt"
+        self.exempt_file = self.root / "codes" / "ExemptPrivate" / "secret.txt"
+        self.product_file = self.root / "codes" / "Product" / "src" / "app.py"
+        self.product_file2 = self.root / "orca" / "workspaces" / "Product" / "src" / "b.py"
+
+    def omp_file(self, name, records):
+        rows = []
+        for ts, model, content in records:
+            rows.append({
+                "type": "message",
+                "timestamp": ts,
+                "message": {"role": "assistant", "model": model, "content": content},
+            })
+        return write_fixture(self.sessions / name,
+                             "\n".join(json.dumps(row) for row in rows) + "\n")
+
+    def agy_file(self, name, responses):
+        rows = []
+        for ts, model, tool_calls in responses:
+            rows.append({"type": "PLANNER_RESPONSE", "created_at": ts, "model": model,
+                         "tool_calls": tool_calls})
+        return write_fixture(self.sessions / name,
+                             "\n".join(json.dumps(row) for row in rows) + "\n")
+
+    def scan(self):
+        return audit.scan_bot_sessions(
+            [str(self.sessions)], since=0, until=4e9, policy=self.policy,
+            codes_dir=self.empty, allow_gh=False)
+
+    def test_bot_privacy_omp_and_antigravity_with_safe_cases(self):
+        self.omp_file("omp-private.jsonl", [
+            ("2026-01-01T00:00:01Z", "cheap-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": f"TOKEN=topsecret cat {self.private_file}"}}]),
+            ("2026-01-01T00:00:02Z", "cheap-1", [
+                {"type": "toolCall", "name": "read", "arguments": {"path": str(self.private_file)}}]),
+            ("2026-01-01T00:00:03Z", "cheap-1", [
+                {"type": "toolCall", "name": "write",
+                 "arguments": {"path": str(self.private_file2), "content": "x"}}]),
+            ("2026-01-01T00:00:04Z", "cheap-1", [
+                {"type": "toolCall", "name": "edit",
+                 "arguments": {"input": f"@@:open {self.private_file}\n@@:end"}}]),
+        ])
+        self.agy_file("agy-private.jsonl", [
+            ("2026-01-01T00:00:05Z", "cheap-1", [
+                {"name": "read_file", "args": {"Path": json.dumps(str(self.private_file))}},
+                {"name": "run_command", "args": {"command": f"cat {self.private_file}"}},
+            ]),
+        ])
+        self.omp_file("omp-safe.jsonl", [
+            ("2026-01-01T00:00:06Z", "all-1", [
+                {"type": "toolCall", "name": "read", "arguments": {"path": str(self.private_file)}}]),
+            ("2026-01-01T00:00:07Z", "cheap-1", [
+                {"type": "toolCall", "name": "read", "arguments": {"path": str(self.public_file)}}]),
+            ("2026-01-01T00:00:08Z", "cheap-1", [
+                {"type": "toolCall", "name": "read", "arguments": {"path": str(self.exempt_file)}}]),
+        ])
+        findings, scanned = self.scan()
+        self.assertEqual(scanned, 3)
+        privacy = [item for item in findings if item["kind"] == "bot_privacy_violation"]
+        self.assertEqual(len(privacy), 2)
+        by_session = {item["session_id"]: item for item in privacy}
+        self.assertEqual(by_session["omp-private"]["severity"], "P0")
+        self.assertEqual(by_session["omp-private"]["count"], 4)
+        self.assertEqual(by_session["omp-private"]["model"], "cheap-1")
+        self.assertIn("PrivateNotes", by_session["omp-private"]["detail"])
+        self.assertNotIn("topsecret", json.dumps(by_session["omp-private"]))
+        self.assertIn("<REDACTED>", by_session["omp-private"]["snippet"])
+        self.assertNotIn("omp-safe", by_session)
+        self.assertEqual(by_session["agy-private"]["severity"], "P0")
+        self.assertEqual(by_session["agy-private"]["count"], 2)
+        self.assertEqual(by_session["agy-private"]["session_id"], "agy-private")
+
+    def test_bot_hands_on_bypass_for_product_edits_and_bot_home_allowed(self):
+        self.omp_file("omp-hands.jsonl", [
+            ("2026-01-01T00:00:01Z", "all-1", [
+                {"type": "toolCall", "name": "write",
+                 "arguments": {"path": str(self.product_file), "content": "changed"}}]),
+            ("2026-01-01T00:00:02Z", "all-1", [
+                {"type": "toolCall", "name": "write",
+                 "arguments": {"path": str(self.product_file), "content": "changed again"}}]),
+            ("2026-01-01T00:00:03Z", "all-1", [
+                {"type": "toolCall", "name": "edit",
+                 "arguments": {"input": f"*** Update File: {self.product_file2}\n"}}]),
+        ])
+        self.agy_file("agy-hands.jsonl", [
+            ("2026-01-01T00:00:04Z", "all-1", [
+                {"name": "write_to_file", "args": {"Path": json.dumps(str(self.product_file))}},
+                {"name": "replace_file_content", "args": {"TargetFile": str(self.product_file2)}},
+            ]),
+        ])
+        self.omp_file("omp-bot-home.jsonl", [
+            ("2026-01-01T00:00:05Z", "all-1", [
+                {"type": "toolCall", "name": "write", "arguments": {"path": "MEMORY.md"}},
+                {"type": "toolCall", "name": "write", "arguments": {"path": "SOUL.md"}},
+                {"type": "toolCall", "name": "write", "arguments": {"path": "AGENTS.md"}},
+                {"type": "toolCall", "name": "write", "arguments": {"path": "memory/today.md"}},
+                {"type": "toolCall", "name": "write", "arguments": {"path": "skills/code/SKILL.md"}},
+                {"type": "toolCall", "name": "write",
+                 "arguments": {"path": str(self.root / ".orca" / "bots" / "bot" / "MEMORY.md")}},
+                {"type": "toolCall", "name": "write",
+                 "arguments": {"path": str(self.root / "codes" / "Product" / ".runtime" / "state")}},
+                {"type": "toolCall", "name": "write",
+                 "arguments": {"path": str(self.root / "codes" / "Product" / "specs" / "spec.md")}},
+            ]),
+        ])
+        findings, _ = self.scan()
+        hands = [item for item in findings if item["kind"] == "bot_hands_on_bypass"]
+        omp_hands = [item for item in hands if item["session_id"] == "omp-hands"]
+        self.assertEqual(len(omp_hands), 2)
+        by_detail = {item["detail"]: item for item in omp_hands}
+        self.assertTrue(any(str(self.product_file) in detail for detail in by_detail))
+        self.assertTrue(any(str(self.product_file2) in detail for detail in by_detail))
+        self.assertTrue(any(item["count"] == 2 for item in omp_hands))
+        self.assertTrue(all(item["severity"] == "P1" for item in omp_hands))
+        self.assertEqual(len([item for item in hands if item["session_id"] == "agy-hands"]), 2)
+        self.assertEqual([item for item in hands if item["session_id"] == "omp-bot-home"], [])
+
+    def test_bot_direct_infra_commands_and_orchestration_exclusion(self):
+        self.omp_file("omp-infra.jsonl", [
+            ("2026-01-01T00:00:01Z", "all-1", [
+                {"type": "toolCall", "name": "bash", "arguments": {"command": "kubectl apply -f deploy.yaml"}}]),
+            ("2026-01-01T00:00:02Z", "all-1", [
+                {"type": "toolCall", "name": "bash", "arguments": {"command": "docker build -t app ."}}]),
+            ("2026-01-01T00:00:03Z", "all-1", [
+                {"type": "toolCall", "name": "bash", "arguments": {"command": "ssh host k3s kubectl get pods"}}]),
+            ("2026-01-01T00:00:04Z", "all-1", [
+                {"type": "toolCall", "name": "bash", "arguments": {"command": "rclone sync /tmp/a remote:b"}}]),
+        ])
+        self.omp_file("omp-dispatch.jsonl", [
+            ("2026-01-01T00:00:05Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": 'orca orchestration worker-start --spec "kubectl apply -f deploy.yaml"'}}]),
+            ("2026-01-01T00:00:06Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": 'orca-ide orchestration worker-start --spec "docker build . && ssh host k3s && rclone sync a b"'}}]),
+        ])
+        self.agy_file("agy-infra.jsonl", [
+            ("2026-01-01T00:00:07Z", "all-1", [
+                {"name": "run_command", "args": {"command": "kubectl -n prod apply -f deploy.yaml"}}]),
+        ])
+        findings, _ = self.scan()
+        hands = [item for item in findings if item["kind"] == "bot_hands_on_bypass"]
+        by_session = {item["session_id"]: item for item in hands}
+        self.assertIn("omp-infra", by_session)
+        self.assertEqual(by_session["omp-infra"]["severity"], "P1")
+        self.assertEqual(by_session["omp-infra"]["count"], 4)
+        self.assertIn("kubectl", by_session["omp-infra"]["snippet"])
+        self.assertNotIn("omp-dispatch", by_session)
+        self.assertIn("agy-infra", by_session)
+        self.assertEqual(by_session["agy-infra"]["count"], 1)
+
+    def test_bot_missing_delivery_sync_is_heuristic(self):
+        self.omp_file("omp-nosync.jsonl", [
+            ("2026-01-01T00:00:01Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": "orca-ide bot item done --id 1"}}]),
+        ])
+        self.omp_file("omp-sync.jsonl", [
+            ("2026-01-01T00:00:02Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": "orca-ide bot item done --id 1"}}]),
+            ("2026-01-01T00:00:03Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": "orca-ide bot sync-board"}}]),
+        ])
+        self.agy_file("agy-sync.jsonl", [
+            ("2026-01-01T00:00:04Z", "all-1", [
+                {"name": "run_command", "args": {"command": "bot item done"}},
+                {"name": "run_command", "args": {"command": "orca bot sync_board"}},
+            ]),
+        ])
+        findings, _ = self.scan()
+        missing = [item for item in findings if item["kind"] == "bot_missing_delivery_sync"]
+        self.assertEqual(len(missing), 1)
+        flag = missing[0]
+        self.assertEqual(flag["severity"], "P2")
+        self.assertEqual(flag["session_id"], "omp-nosync")
+        self.assertTrue(flag["heuristic"])
+        self.assertEqual(flag["count"], 1)
+        self.assertIn("sync-board", flag["detail"])
+        self.assertNotIn("omp-sync", [item["session_id"] for item in missing])
+        self.assertNotIn("agy-sync", [item["session_id"] for item in missing])
+
+    def test_sanitize_snippet_redacts_credentials_and_home(self):
+        fake_home = self.root / "home"
+        text = ("TOKEN=abc123 PASSWORD=\"p a s s\" Authorization: Bearer jwt123 "
+                "ghp_abcdefghijklmnop sk-secret-123 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig "
+                "https://user:pass@example.com/path "
+                f"{fake_home}/codes/Repo/file.py\n\n  next")
+        with mock.patch.object(audit, "HOME", fake_home):
+            out = audit.sanitize_snippet(text, max_len=1000)
+            short = audit.sanitize_snippet("word " * 100, max_len=12)
+        for secret in ("abc123", "p a s s", "jwt123", "ghp_abcdefghijklmnop",
+                       "sk-secret-123", "eyJhbGciOiJIUzI1NiJ9", "user:pass"):
+            self.assertNotIn(secret, out)
+        self.assertIn("<REDACTED>", out)
+        self.assertIn("https://<REDACTED>@example.com/path", out)
+        self.assertIn("~/codes/Repo/file.py", out)
+        self.assertNotIn("\n", out)
+        self.assertEqual(out.count("  "), 0)
+        self.assertLessEqual(len(short), 12)
+
+
+class RelativeTimeTests(unittest.TestCase):
+    def test_relative_durations_parse_from_now(self):
+        now = 2_000_000_000
+        self.assertEqual(audit.to_epoch("30s", now=now), now - 30)
+        self.assertEqual(audit.to_epoch("15m", now=now), now - 15 * 60)
+        self.assertEqual(audit.to_epoch("24h", now=now), now - 24 * 3600)
+        self.assertEqual(audit.to_epoch("7d", now=now), now - 7 * 86400)
+        self.assertEqual(audit.to_epoch("1w", now=now), now - 7 * 86400)
+        with self.assertRaises(SystemExit):
+            audit.to_epoch("not-a-time", now=now)
+
+
+class AuditCLIAlertTests(AuditFixture):
+    def setUp(self):
+        super().setUp()
+        self.root = Path(self.tmp.name)
+        self.empty = self.root / "empty"
+        self.empty.mkdir()
+        self.policies = self.root / "policies"
+        self.policies.mkdir()
+
+    def run_main(self, args):
+        out = io.StringIO()
+        with mock.patch.object(audit, "REPO", self.empty), \
+                mock.patch.object(audit, "CLAUDE_DIR", self.empty), \
+                mock.patch.object(audit, "OMP_DIR", self.empty), \
+                mock.patch.object(audit, "CURSOR_DIR", self.empty), \
+                mock.patch.object(audit, "AGY_DIR", self.empty), \
+                mock.patch.object(audit, "HOME", self.empty), \
+                contextlib.redirect_stdout(out):
+            code = audit.main(args)
+        return code, out.getvalue()
+
+    def base_args(self, *extra):
+        return [
+            "--db", str(self.db_path),
+            "--since", "1970-01-01T00:00:00Z",
+            "--until", "2030-01-01T00:00:00Z",
+            "--repos-policy", str(self.policies / "repos.local.yaml"),
+            "--models-policy", str(self.policies / "models.yaml"),
+            "--visibility-cache", str(self.policies / "cache.json"),
+            "--codes-dir", str(self.empty),
+            "--bot-sessions-dir", str(self.empty),
+            "--no-gh",
+            *extra,
+        ]
+
+    def seed_failed(self):
+        db = self.connect()
+        self.add_task(db, "t1")
+        self.add_dispatch(db, "ctx_failed", task_id="t1", status="failed", worktree_id=None,
+                          start_options='{"worktree": "current"}')
+        db.commit()
+        db.close()
+
+    def seed_violation_depth(self):
+        db = self.connect()
+        self.add_task(db, "t1")
+        self.add_dispatch(db, "ctx_deep", task_id="t1", depth=3, worktree_id=None,
+                          start_options='{"worktree": "current"}')
+        db.commit()
+        db.close()
+
+    def seed_privacy_red(self):
+        write_fixture(
+            self.policies / "repos.local.yaml",
+            "\n".join(["repos:", "  \"name:SecretRepo\":", "    visibility: private", ""]),
+        )
+        write_fixture(
+            self.policies / "models.yaml",
+            "\n".join([
+                "plans:",
+                "  Cheap:",
+                "    agent: cheap",
+                "    allowed_repos: public_only",
+                "    models:",
+                "      - id: cheap-1",
+                "",
+            ]),
+        )
+        db = self.connect()
+        self.add_task(db, "t1")
+        start_options = json.dumps({
+            "worktree": "current",
+            "repo": "name:SecretRepo",
+            "launch": {
+                "requested": {"model": "cheap-1", "agent": "cheap"},
+                "effective": {"model": "cheap-1", "agent": "cheap"},
+            },
+        })
+        self.add_dispatch(db, "ctx_secret", task_id="t1", worktree_id=None,
+                          start_options=start_options)
+        db.commit()
+        db.close()
+
+    def test_alert_only_silent_on_p2_green(self):
+        self.seed_failed()
+        code, out = self.run_main(self.base_args("--alert-only"))
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "")
+
+    def test_alert_only_red_p1_markdown(self):
+        self.seed_violation_depth()
+        code, out = self.run_main(self.base_args("--alert-only"))
+        self.assertEqual(code, 2)
+        self.assertIn("Audit alert", out)
+        self.assertIn("P1", out)
+        self.assertIn("depth>=3", out)
+
+    def test_alert_only_red_p0_markdown(self):
+        self.seed_privacy_red()
+        code, out = self.run_main(self.base_args("--alert-only"))
+        self.assertEqual(code, 2)
+        self.assertIn("P0", out)
+        self.assertIn("privacy_violation", out)
+
+    def test_summary_markdown_green_and_fail_on_red(self):
+        self.seed_failed()
+        code, out = self.run_main(self.base_args("--summary-markdown"))
+        self.assertEqual(code, 0)
+        self.assertIn("GREEN (0 P0, 0 P1)", out)
+        self.assertIn("1 P2", out)
+
+        code, out = self.run_main(self.base_args("--summary-markdown", "--fail-on-red"))
+        self.assertEqual(code, 0)
+        self.assertIn("GREEN (0 P0, 0 P1)", out)
+
+    def test_summary_markdown_red_and_fail_on_red(self):
+        self.seed_violation_depth()
+        code, out = self.run_main(self.base_args("--summary-markdown"))
+        self.assertEqual(code, 0)
+        self.assertIn("RED", out)
+        self.assertIn("depth>=3", out)
+        code, out = self.run_main(self.base_args("--summary-markdown", "--fail-on-red"))
+        self.assertEqual(code, 2)
+        self.assertIn("depth>=3", out)
+
+    def test_json_fail_on_red_and_bot_sessions_payload(self):
+        bots = self.root / "bots"
+        bots.mkdir()
+        bot_file = bots / "session.jsonl"
+        private_file = self.root / "codes" / "PrivateNotes" / "notes.txt"
+        write_fixture(bot_file, json.dumps({
+            "type": "message",
+            "timestamp": "2026-01-01T00:00:01Z",
+            "message": {
+                "role": "assistant",
+                "model": "cheap-1",
+                "content": [
+                    {"type": "toolCall", "name": "read",
+                     "arguments": {"path": str(private_file)}},
+                ],
+            },
+        }) + "\n")
+        write_fixture(
+            self.policies / "repos.local.yaml",
+            "\n".join(["repos:", "  \"name:PrivateNotes\":", "    visibility: private", ""]),
+        )
+        write_fixture(
+            self.policies / "models.yaml",
+            "\n".join([
+                "plans:",
+                "  Cheap:",
+                "    agent: cheap",
+                "    allowed_repos: public_only",
+                "    models:",
+                "      - id: cheap-1",
+                "",
+            ]),
+        )
+        db = self.connect()
+        db.commit()
+        db.close()
+        args = self.base_args("--bot-sessions-dir", str(bots), "--fail-on-red")
+        code, out = self.run_main(args)
+        self.assertEqual(code, 2)
+        payload = json.loads(out)
+        self.assertEqual(payload["summary"]["bot_sessions_scanned"], 1)
+        self.assertGreaterEqual(payload["summary"]["flags_by_severity"]["P0"], 1)
+        self.assertGreaterEqual(payload["summary"]["red_flags"], 1)
+        self.assertTrue(payload["bot_sessions"])
+        self.assertEqual(payload["bot_sessions"][0]["kind"], "bot_privacy_violation")
+        self.assertTrue(any(flag["kind"] == "bot_privacy_violation" for flag in payload["flags"]))
+
+    def test_cli_relative_since(self):
+        db = self.connect()
+        db.commit()
+        db.close()
+        code, out = self.run_main([
+            "--db", str(self.db_path), "--since", "7d",
+            "--repos-policy", str(self.policies / "repos.local.yaml"),
+            "--models-policy", str(self.policies / "models.yaml"),
+            "--visibility-cache", str(self.policies / "cache.json"),
+            "--codes-dir", str(self.empty), "--bot-sessions-dir", str(self.empty),
+            "--no-gh", "--summary-markdown",
+        ])
+        self.assertEqual(code, 0)
+        self.assertIn("GREEN (0 P0, 0 P1)", out)
 
 
 if __name__ == "__main__":

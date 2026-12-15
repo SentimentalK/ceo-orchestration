@@ -9,13 +9,21 @@ Usage: python3 audit/audit.py --since <commit|ISO time> [--until <commit|ISO tim
 
 import argparse
 import json
+import os
 import re
+import shlex
 import sqlite3
 import statistics
 import subprocess
+import time
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    import yaml
+except ImportError:
+    yaml = None
 
 HOME = Path.home()
 REPO = Path(__file__).resolve().parent.parent
@@ -23,6 +31,7 @@ ORCA_DB = HOME / ".config/orca/orchestration.db"
 CLAUDE_DIR = HOME / ".claude/projects"
 OMP_DIR = HOME / ".omp/agent/sessions"
 CURSOR_DIR = HOME / ".cursor/chats"
+AGY_DIR = HOME / ".config/orca/agy-sessions"
 ID_RE = re.compile(rb"ctx_[0-9a-f]{12}")
 RULES_VER_RE = re.compile(r"\brules=(v\d+\.\d+(?:\.\d+)?)\b")
 HEARTBEAT_MIN_GAP = 30  # roles/master.md R12.1
@@ -30,6 +39,25 @@ LAUNCH_SLACK_S = 600
 REMOTE_TERMINAL_STATUSES = ("completed", "failed", "stopped", "abandoned", "cancelled")
 REVIEW_DISPATCH_RE = re.compile(r"review|复核|评审", re.I)
 MERGE_MESSAGE_RE = re.compile(r"\bmerg(?:e|ed|ing)\b[^\n]{0,120}\b(?:main|master)\b", re.I)
+GH_TIMEOUT_S = 5
+REL_TIME_RE = re.compile(r"^(\d+)([smhdw])$")
+REL_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+FLAG_SEVERITY = {
+    "privacy_violation": "P0",
+    "bot_privacy_violation": "P0",
+    "bot_hands_on_bypass": "P1",
+    "depth>=3": "P1",
+    "merge_before_review": "P1",
+    "bot_missing_delivery_sync": "P2",
+    "flat_m_task": "P2",
+    "leftover_worktree": "P2",
+    "heartbeat_too_frequent": "P2",
+    "failed": "P2",
+    "worker_reported_failed": "P2",
+    "terminal_not_released": "P2",
+    "terminal_retained_user": "P2",
+}
 
 
 def is_worker_reported_failure(last_failure):
@@ -42,16 +70,20 @@ def is_worker_reported_failure(last_failure):
         return '"provenance":"worker_report"' in last_failure and '"outcome":"failed"' in last_failure
 
 
-def to_epoch(ref):
-    """Commit-ish (in this repo) or ISO time -> epoch seconds (naive time = UTC)."""
-    out = subprocess.run(["git", "-C", str(REPO), "show", "-s", "--format=%ct", ref, "--"],
+def to_epoch(ref, now=None):
+    """Commit-ish (in this repo), ISO time, or relative duration -> epoch seconds."""
+    rel = REL_TIME_RE.fullmatch(str(ref).strip())
+    if rel:
+        base = time.time() if now is None else now
+        return float(base) - int(rel.group(1)) * REL_UNITS[rel.group(2)]
+    out = subprocess.run(["git", "-C", str(REPO), "show", "-s", "--format=%ct", str(ref), "--"],
                          capture_output=True, text=True)
     if out.returncode == 0 and out.stdout.strip():
         return float(out.stdout.strip())
     try:
-        dt = datetime.fromisoformat(ref.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(str(ref).replace("Z", "+00:00"))
     except ValueError:
-        raise SystemExit(f"not a commit or ISO time: {ref}")
+        raise SystemExit(f"not a commit, ISO time, or relative duration: {ref}")
     return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
 
 
@@ -367,7 +399,8 @@ def attach_transcripts(dispatches, since):
     return conductors
 
 
-def summarize(dispatches, conductors, msg_types, unreleased, privacy_unverified=0):
+def summarize(dispatches, conductors, msg_types, unreleased, privacy_unverified=0,
+              flags_out=(), bot_sessions_scanned=0):
     def add(acc, tokens):
         for k, v in (tokens or {}).items():
             if v is not None:
@@ -393,6 +426,11 @@ def summarize(dispatches, conductors, msg_types, unreleased, privacy_unverified=
     worker_rep_fail = sum(1 for d in dispatches if d["worker_reported_failure"])
     infra_fail = sum(1 for d in dispatches if d["status"] == "failed" and not d["worker_reported_failure"])
     unrel_user = sum(1 for u in unreleased if u.get("retained_reason") == "user_requested")
+    by_severity = {"P0": 0, "P1": 0, "P2": 0}
+    for flag in flags_out or ():
+        severity = severity_of_flag(flag)
+        if severity in by_severity:
+            by_severity[severity] += 1
     return {
         "dispatches": len(dispatches),
         "by_role": Counter(d["role"] for d in dispatches),
@@ -425,7 +463,17 @@ def summarize(dispatches, conductors, msg_types, unreleased, privacy_unverified=
             "user_requested": unrel_user,
             "other": len(unreleased) - unrel_user,
         },
+        "flags_by_severity": by_severity,
+        "red_flags": by_severity["P0"] + by_severity["P1"],
+        "bot_sessions_scanned": bot_sessions_scanned,
     }
+
+
+def severity_of_flag(flag):
+    severity = flag.get("severity") if isinstance(flag, dict) else None
+    if severity in ("P0", "P1", "P2"):
+        return severity
+    return FLAG_SEVERITY.get(flag.get("kind") if isinstance(flag, dict) else None, "P2")
 
 
 def dispatch_item_key(d):
@@ -444,7 +492,7 @@ def flag_flat_m_task(dispatches):
         if len(depth_one) < 3 or any(d["dispatch_id"] in children for d in members):
             continue
         ids = [d["dispatch_id"] for d in depth_one]
-        out.append({"kind": "flat_m_task", "dispatch_id": ids[0],
+        out.append({"kind": "flat_m_task", "severity": "P2", "dispatch_id": ids[0],
                     "detail": f"{len(depth_one)} depth=1 dispatches: {', '.join(ids)}"})
     return out
 
@@ -461,7 +509,8 @@ def flag_leftover_worktree(dispatches, unreleased):
             continue
         if d["dispatch_id"] in held or not Path(path).is_dir():
             continue
-        out.append({"kind": "leftover_worktree", "dispatch_id": d["dispatch_id"], "detail": path})
+        out.append({"kind": "leftover_worktree", "severity": "P2",
+                    "dispatch_id": d["dispatch_id"], "detail": path})
     return out
 
 
@@ -488,24 +537,427 @@ def flag_merge_before_review(dispatches, messages):
         if last_review is not None and msg["created_at"] >= epoch_of(last_review["completed_at"]):
             continue
         review_ref = last_review["dispatch_id"] if last_review else "no review dispatch"
-        out.append({"kind": "merge_before_review", "dispatch_id": sender["dispatch_id"],
+        out.append({"kind": "merge_before_review", "severity": "P1",
+                    "dispatch_id": sender["dispatch_id"],
                     "detail": f"message {msg['id']} before {review_ref}"})
     return out
 
 
-def repo_allows_public(entry):
-    if not isinstance(entry, dict):
-        return False
-    if str(entry.get("visibility") or "").strip().lower() == "public":
-        return True
-    return entry.get("allow_public_models") is True
+def default_agent_fleet_dir():
+    raw = os.environ.get("AGENT_FLEET_DIR")
+    return Path(raw).expanduser() if raw else HOME / "codes" / "agent-fleet"
 
 
-def repo_key_matches(key, targets):
-    key = str(key)
-    if key.startswith("name:"):
-        return bool({key, key[len("name:"):]} & targets)
-    return key in targets
+def _default_repos_policy_path():
+    raw = os.environ.get("AGENT_FLEET_REPOS_POLICY")
+    return Path(raw).expanduser() if raw else default_agent_fleet_dir() / "policy" / "repos.local.yaml"
+
+
+def _default_models_policy_path():
+    raw = os.environ.get("AGENT_FLEET_MODELS_POLICY")
+    return Path(raw).expanduser() if raw else default_agent_fleet_dir() / "policy" / "models.yaml"
+
+
+def _default_visibility_cache_path():
+    return default_agent_fleet_dir() / ".runtime" / "repo-visibility-cache.json"
+
+
+def _read_policy_yaml(path, label, statuses):
+    p = Path(path).expanduser()
+    if not p.is_file():
+        statuses[label] = "missing"
+        return {}
+    try:
+        text = p.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        statuses[label] = "unreadable"
+        return {}
+    if yaml is not None:
+        try:
+            data = yaml.safe_load(text)
+        except Exception:
+            statuses[label] = "parse_error"
+            return {}
+    else:
+        try:
+            data = json.loads(text)
+        except ValueError:
+            statuses[label] = "parse_error"
+            return {}
+    if data is None:
+        statuses[label] = "empty"
+        return {}
+    if not isinstance(data, dict):
+        statuses[label] = "invalid"
+        return {}
+    statuses[label] = "ok"
+    return data
+
+
+def _extract_plans(cfg, public_models, public_agents, all_repo_models):
+    plans = cfg.get("plans") if isinstance(cfg, dict) else None
+    iterable = plans.values() if isinstance(plans, dict) else plans if isinstance(plans, list) else ()
+    for plan in iterable:
+        if not isinstance(plan, dict):
+            continue
+        allowed = str(plan.get("allowed_repos") or "").strip().lower()
+        if allowed not in ("public_only", "all"):
+            continue
+        if allowed == "public_only":
+            agent = plan.get("agent")
+            if isinstance(agent, str) and agent.strip():
+                public_agents.add(agent.strip())
+        models = plan.get("models")
+        if isinstance(models, dict):
+            models = models.values()
+        for model in models or ():
+            model_id = model.get("id") if isinstance(model, dict) else model
+            if not isinstance(model_id, str) or not model_id:
+                continue
+            if allowed == "public_only":
+                public_models.add(model_id)
+            else:
+                all_repo_models.add(model_id)
+
+
+def _merge_repo_entries(dst, entries):
+    if not isinstance(entries, dict):
+        return
+    for key, entry in entries.items():
+        key = str(key)
+        slug = SLUG_RE.match(key)
+        if slug:
+            for existing in list(dst):
+                if SLUG_RE.match(str(existing)) and str(existing).lower() == key.lower():
+                    dst.pop(existing, None)
+        dst[key] = entry
+
+
+def _load_visibility_cache(path, statuses):
+    p = Path(path).expanduser()
+    if not p.is_file():
+        statuses["visibility_cache"] = "missing"
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        statuses["visibility_cache"] = "parse_error"
+        return {}
+    if not isinstance(data, dict):
+        statuses["visibility_cache"] = "invalid"
+        return {}
+    entries = data
+    if isinstance(data.get("repos"), dict):
+        entries = {**{k: v for k, v in data.items() if k != "repos"}, **data["repos"]}
+    cache = {}
+    for slug, value in entries.items():
+        if not isinstance(slug, str) or "/" not in slug:
+            continue
+        if isinstance(value, bool):
+            private = value
+        elif isinstance(value, dict) and isinstance(value.get("is_private"), bool):
+            private = value["is_private"]
+        else:
+            continue
+        cache[slug.strip().lower()] = private
+    statuses["visibility_cache"] = "ok"
+    return cache
+
+
+def load_policy(repos_policy_path=None, models_policy_path=None, legacy_models_cfg=None,
+                visibility_cache_path=None):
+    repos_path = (_default_repos_policy_path() if repos_policy_path is None
+                  else Path(repos_policy_path).expanduser())
+    models_path = (_default_models_policy_path() if models_policy_path is None
+                   else Path(models_policy_path).expanduser())
+    cache_path = (_default_visibility_cache_path() if visibility_cache_path is None
+                  else Path(visibility_cache_path).expanduser())
+    statuses = {}
+    repos_data = _read_policy_yaml(repos_path, "repos_policy", statuses)
+    models_data = _read_policy_yaml(models_path, "models_policy", statuses)
+    visibility_cache = _load_visibility_cache(cache_path, statuses)
+
+    public_models, public_agents, all_repo_models = set(), set(), set()
+    repos = {}
+    if isinstance(legacy_models_cfg, dict):
+        _extract_plans(legacy_models_cfg, public_models, public_agents, all_repo_models)
+        _merge_repo_entries(repos, legacy_models_cfg.get("repos"))
+    _extract_plans(models_data, public_models, public_agents, all_repo_models)
+    _merge_repo_entries(repos, repos_data.get("repos"))
+    return {
+        "public_models": public_models,
+        "public_agents": public_agents,
+        "all_repo_models": all_repo_models,
+        "repos": repos,
+        "visibility_cache": visibility_cache,
+        "policy_status": statuses,
+    }
+
+
+def _policy_from_legacy(cfg):
+    public_models, public_agents, all_repo_models = set(), set(), set()
+    repos = {}
+    if isinstance(cfg, dict):
+        _extract_plans(cfg, public_models, public_agents, all_repo_models)
+        _merge_repo_entries(repos, cfg.get("repos"))
+    return {
+        "public_models": public_models,
+        "public_agents": public_agents,
+        "all_repo_models": all_repo_models,
+        "repos": repos,
+        "visibility_cache": {},
+        "policy_status": {"repos_policy": "legacy_cfg", "models_policy": "legacy_cfg",
+                          "visibility_cache": "not_read"},
+    }
+
+
+def is_public_only_model(model, agent, policy):
+    policy = policy if isinstance(policy, dict) else {}
+    if model is not None:
+        model_str = str(model)
+        if model_str in (policy.get("all_repo_models") or set()):
+            return False
+        if model_str in (policy.get("public_models") or set()):
+            return True
+        lowered = model_str.lower()
+        return lowered.startswith("opencode-go/") or "deepseek" in lowered
+    return agent is not None and str(agent) in (policy.get("public_agents") or set())
+
+
+def _safe_resolve(path):
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        try:
+            return path.absolute()
+        except OSError:
+            return path
+
+
+def _github_slug_from_text(text):
+    match = re.search(r"github\.com[:/]([^/\s]+)/([^/\s#?]+)", str(text), re.I)
+    if not match:
+        return None
+    owner, repo = match.group(1), match.group(2).rstrip("/")
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    return f"{owner}/{repo}" if owner and repo else None
+
+
+_GIT_SLUG_MEMO = {}
+
+
+def _git_origin_slug(repo_dir):
+    key = str(_safe_resolve(repo_dir))
+    if key in _GIT_SLUG_MEMO:
+        return _GIT_SLUG_MEMO[key]
+    slug = None
+    try:
+        out = subprocess.run(["git", "-C", str(repo_dir), "remote", "get-url", "origin"],
+                             capture_output=True, text=True)
+        if out.returncode == 0:
+            slug = _github_slug_from_text(out.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    _GIT_SLUG_MEMO[key] = slug
+    return slug
+
+
+def _collect_repo_candidates(targets):
+    raw_targets = [targets] if isinstance(targets, str) else list(targets or ())
+    raw_values, paths, names, slugs = set(), [], [], set()
+
+    def add_name(value):
+        if value and value not in names:
+            names.append(value)
+
+    def process(token):
+        token = token.strip()
+        if not token:
+            return
+        if any(ch.isspace() for ch in token):
+            try:
+                exists = Path(token).expanduser().exists()
+            except OSError:
+                exists = False
+            if not exists:
+                try:
+                    tokens = shlex.split(token)
+                except ValueError:
+                    tokens = token.split()
+                if len(tokens) > 1:
+                    for part in tokens:
+                        process(part)
+                    return
+        raw_values.add(token)
+        if token.startswith("name:"):
+            repo = token[len("name:"):].strip()
+            add_name(repo)
+            return
+        slug = _github_slug_from_text(token)
+        if slug:
+            slugs.add(slug.lower())
+        path_like = token.startswith(("~", "/", ".", "..")) or "/" in token or "\\" in token
+        if not path_like:
+            add_name(token)
+            return
+        if SLUG_RE.match(token) and not token.startswith(("~", "/", ".", "..")):
+            slugs.add(token.lower())
+        path = Path(token).expanduser()
+        resolved = _safe_resolve(path)
+        paths.append(resolved)
+        add_name(path.name)
+        add_name(path.parent.name)
+        for parts in (path.parts, resolved.parts):
+            for index, part in enumerate(parts[:-1]):
+                if part in ("codes", "workspaces"):
+                    add_name(parts[index + 1])
+
+    for raw in raw_targets:
+        if isinstance(raw, str):
+            process(raw)
+    return raw_values, paths, names, slugs
+
+
+def _match_registry(repos, raw_values, paths, names, slugs):
+    if not isinstance(repos, dict) or not repos:
+        return None
+    entries = list(repos.items())
+    slug_tails = {slug.split("/", 1)[1] for slug in slugs if "/" in slug}
+    tail_groups = defaultdict(list)
+    for key, entry in entries:
+        key = str(key)
+        if SLUG_RE.match(key) and not key.startswith(("~", "/", ".", "..")):
+            tail_groups[key.split("/", 1)[1].lower()].append((key, entry))
+    for key, entry in entries:
+        key = str(key)
+        if key.startswith("name:") or SLUG_RE.match(key):
+            continue
+        key_path = _safe_resolve(Path(key).expanduser())
+        for path in paths:
+            if path == key_path or key_path in path.parents:
+                return key, entry
+    for key, entry in entries:
+        key = str(key)
+        if key.startswith("name:"):
+            repo = key[len("name:"):]
+            if repo in names or repo in raw_values or key in raw_values:
+                return key, entry
+    for key, entry in entries:
+        key = str(key)
+        if SLUG_RE.match(key) and key.lower() in slugs:
+            return key, entry
+    for key, entry in entries:
+        key = str(key)
+        if not key.startswith("name:") and not SLUG_RE.match(key) and key in raw_values:
+            return key, entry
+    for name in names:
+        lowered = name.lower()
+        if not lowered or lowered in slug_tails:
+            continue
+        matches = tail_groups.get(lowered, [])
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
+def _match_visibility_cache(cache, names, slugs):
+    if not isinstance(cache, dict) or not cache:
+        return None
+    normalized = {}
+    for slug, value in cache.items():
+        if not isinstance(slug, str) or "/" not in slug:
+            continue
+        if isinstance(value, bool):
+            private = value
+        elif isinstance(value, dict) and isinstance(value.get("is_private"), bool):
+            private = value["is_private"]
+        else:
+            continue
+        normalized[slug.strip().lower()] = private
+    for slug in sorted(slugs):
+        if slug in normalized:
+            return slug, normalized[slug]
+    slug_tails = {slug.split("/", 1)[1] for slug in slugs if "/" in slug}
+    tails = defaultdict(list)
+    for slug in normalized:
+        tails[slug.rsplit("/", 1)[1]].append(slug)
+    for name in names:
+        lowered = name.lower()
+        if not lowered or lowered in slug_tails:
+            continue
+        matches = tails.get(lowered, [])
+        if len(matches) == 1:
+            slug = matches[0]
+            return slug, normalized[slug]
+    return None
+
+
+def _gh_repo_classification(slug):
+    try:
+        out = subprocess.run(["gh", "repo", "view", slug, "--json", "isPrivate,visibility"],
+                             capture_output=True, text=True, timeout=GH_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    try:
+        data = json.loads(out.stdout)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    private = data.get("isPrivate")
+    visibility = str(data.get("visibility") or "").strip().lower()
+    if private is False and visibility == "public":
+        return "public", slug
+    if private is True or visibility in ("private", "internal"):
+        return "confidential_private", slug
+    return None
+
+
+def classify_repo(targets, policy, codes_dir=None, allow_gh=False, gh_memo=None):
+    policy = policy if isinstance(policy, dict) else {}
+    raw_values, paths, names, slugs = _collect_repo_candidates(targets)
+    if codes_dir is not None:
+        codes_path = Path(codes_dir).expanduser()
+        for name in names:
+            if not name or name in (".", "..") or "/" in name or "\\" in name:
+                continue
+            repo_dir = codes_path / name
+            if not (repo_dir / ".git").exists():
+                continue
+            slug = _git_origin_slug(repo_dir)
+            if slug:
+                slugs.add(slug.lower())
+
+    matched = _match_registry(policy.get("repos"), raw_values, paths, names, slugs)
+    if matched is not None:
+        key, entry = matched
+        if isinstance(entry, dict):
+            visibility = str(entry.get("visibility") or "").strip().lower()
+            if visibility == "public":
+                return "public", key
+            if entry.get("allow_public_models") is True:
+                return "exempt_private", key
+        return "confidential_private", key
+
+    matched_cache = _match_visibility_cache(policy.get("visibility_cache"), names, slugs)
+    if matched_cache is not None:
+        slug, is_private = matched_cache
+        return ("confidential_private" if is_private else "public"), slug
+
+    if allow_gh and slugs:
+        memo = gh_memo if isinstance(gh_memo, dict) else {}
+        for slug in sorted(slugs):
+            if slug in memo:
+                result = memo[slug]
+            else:
+                result = _gh_repo_classification(slug)
+                memo[slug] = result
+            if result is not None:
+                return result
+    return "unknown", None
 
 
 def privacy_targets(d):
@@ -523,88 +975,765 @@ def privacy_targets(d):
     return targets
 
 
-def flag_privacy_violation(dispatches, cfg):
-    raw_repos = (cfg or {}).get("repos")
-    repos = raw_repos if isinstance(raw_repos, dict) else {}
-    public_models, public_agents = set(), set()
-    for plan in ((cfg or {}).get("plans") or {}).values():
-        if not isinstance(plan, dict) or plan.get("allowed_repos") != "public_only":
-            continue
-        public_models.update(m["id"] for m in plan.get("models") or [] if m.get("id"))
-        if plan.get("agent"):
-            public_agents.add(plan["agent"])
+def flag_privacy_violation(dispatches, cfg, policy=None, codes_dir=None, allow_gh=False):
+    if policy is None:
+        if cfg is None:
+            return [], 0
+        policy = _policy_from_legacy(cfg)
+    elif not isinstance(policy, dict):
+        policy = _policy_from_legacy(cfg)
     out, unverified = [], 0
+    gh_memo = {}
     for d in dispatches:
         model = d.get("model_effective") or d.get("model_requested")
-        launch = model if model is not None else d.get("agent")
-        if model is not None:
-            if model not in public_models:
-                continue
-        elif launch not in public_agents:
+        agent = d.get("agent")
+        launch = model if model is not None else agent
+        if not is_public_only_model(model, agent, policy):
             continue
         targets = privacy_targets(d)
-        matched = next((key for key in repos if repo_key_matches(key, targets)), None)
-        if matched is None:
+        result, key = classify_repo(targets, policy, codes_dir=codes_dir, allow_gh=allow_gh,
+                                    gh_memo=gh_memo)
+        if result == "unknown":
             unverified += 1
             continue
-        if not repo_allows_public(repos[matched]):
-            out.append({"kind": "privacy_violation", "dispatch_id": d["dispatch_id"],
-                        "detail": f"{launch} on {matched}"})
+        if result == "confidential_private":
+            out.append({"kind": "privacy_violation", "severity": "P0",
+                        "dispatch_id": d["dispatch_id"], "detail": f"{launch} on {key}"})
     return out, unverified
 
 
-def flags(dispatches, unreleased, messages=(), privacy_flags=()):
+def flags(dispatches, unreleased, messages=(), privacy_flags=(), bot_flags=()):
     out = []
     for d in dispatches:
         if d["role"] == "violation":
-            out.append({"kind": "depth>=3", "dispatch_id": d["dispatch_id"],
+            out.append({"kind": "depth>=3", "severity": "P1", "dispatch_id": d["dispatch_id"],
                         "detail": f'depth {d["depth"]}, created by {d["creator_dispatch_id"]}'})
         gap = d["median_heartbeat_gap_min"]
         if d["role"] == "master" and gap is not None and gap < HEARTBEAT_MIN_GAP and d["heartbeats"] > 3:
-            out.append({"kind": "heartbeat_too_frequent", "dispatch_id": d["dispatch_id"],
+            out.append({"kind": "heartbeat_too_frequent", "severity": "P2",
+                        "dispatch_id": d["dispatch_id"],
                         "detail": f'{d["heartbeats"]} heartbeats, median gap {gap} min'})
         if d["status"] == "failed":
             kind = "worker_reported_failed" if d["worker_reported_failure"] else "failed"
-            out.append({"kind": kind, "dispatch_id": d["dispatch_id"],
+            out.append({"kind": kind, "severity": "P2", "dispatch_id": d["dispatch_id"],
                         "detail": d["termination_reason"] or d["last_failure"]})
     for u in unreleased:
         kind = "terminal_retained_user" if u.get("retained_reason") == "user_requested" else "terminal_not_released"
-        out.append({"kind": kind, "dispatch_id": u["owner_dispatch_id"],
+        out.append({"kind": kind, "severity": "P2", "dispatch_id": u["owner_dispatch_id"],
                     "detail": f'{u["release_state"]}/{u["ownership_state"]} {u["retained_reason"] or ""}'.strip()})
     out += flag_flat_m_task(dispatches)
     out += flag_leftover_worktree(dispatches, unreleased)
     out += flag_merge_before_review(dispatches, messages)
     out += list(privacy_flags)
+    out += list(bot_flags)
+    for flag in out:
+        if isinstance(flag, dict) and flag.get("severity") not in ("P0", "P1", "P2"):
+            flag["severity"] = FLAG_SEVERITY.get(flag.get("kind"), "P2")
     return out
 
 
-def main():
+URL_CRED_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s:@]+):([^@\s/]+)@")
+GH_TOKEN_RE = re.compile(r"\bgh[pousr]_[A-Za-z0-9]+\b")
+SK_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_-]+")
+JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
+CRED_KEY_RE = re.compile(
+    r"\b((?:[A-Za-z0-9]+[_-])*(?:API_KEY|PASSWORD|AUTHORIZATION|PASSWD|COOKIE|SECRET|TOKEN|BEARER))\b"
+    r"(\s*(?:=|:)?\s*)"
+    r"(?:(?:Bearer|Basic)\s+)?"
+    r"(?:([\"'])([^\"']*)\3|([^\s\"'&;,]+))",
+    re.I,
+)
+BOT_ITEM_DONE_RE = re.compile(r"\bbot\s+item\s+done\b", re.I)
+OMP_READ_TOOLS = {"read", "grep", "find"}
+OMP_WRITE_TOOLS = {"write", "edit"}
+OMP_BASH_TOOLS = {"bash"}
+AGY_READ_TOOLS = {"read_file", "view_file", "grep_search", "find_by_name", "list_dir"}
+AGY_WRITE_TOOLS = {"edit_file", "write_file", "write_to_file", "replace_file_content",
+                   "multi_replace_file_content"}
+AGY_BASH_TOOLS = {"run_command"}
+PATH_ARG_KEYS = ("path", "file_path", "file", "Path", "TargetFile", "SearchPath",
+                 "DirectoryPath", "SearchDirectory", "AbsolutePath", "filepath",
+                 "filename", "directory", "dir_path")
+COMMAND_ARG_KEYS = ("command", "CommandLine", "commandLine", "command_line", "cmd", "Command")
+PATCH_OPEN_RE = re.compile(r"(?m)^\s*@@:open\s+(.+?)\s*$")
+PATCH_FILE_RE = re.compile(r"(?m)^\s*\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+?)\s*$")
+DOCKER_INFRA_RE = re.compile(
+    r"\bdocker\b[^;&|\n]*?\b(?:compose\s+(?:up|down|restart)|build|push|run)\b", re.I)
+KUBECTL_INFRA_RE = re.compile(
+    r"\bkubectl\b[^;&|\n]*?\b(?:apply|rollout|delete|patch|scale|create|replace|set|exec|cp)\b",
+    re.I,
+)
+HELM_INFRA_RE = re.compile(
+    r"\bhelm\b[^;&|\n]*?\b(?:install|upgrade|uninstall|rollback)\b", re.I)
+SSH_INFRA_RE = re.compile(r"\bssh\b[^;&|\n]*?\b(?:k3s|kubectl|docker|systemctl|helm)\b", re.I)
+RCLONE_INFRA_RE = re.compile(
+    r"\brclone\b[^;&|\n]*?\b(?:copy|sync|move|delete|purge)\b", re.I)
+INFRA_RES = (DOCKER_INFRA_RE, KUBECTL_INFRA_RE, HELM_INFRA_RE, SSH_INFRA_RE, RCLONE_INFRA_RE)
+
+
+def sanitize_snippet(text, max_len=160):
+    if text is None:
+        return ""
+    value = str(text)
+    value = URL_CRED_RE.sub(r"\1<REDACTED>@", value)
+    value = GH_TOKEN_RE.sub("<REDACTED>", value)
+    value = SK_TOKEN_RE.sub("<REDACTED>", value)
+    value = JWT_RE.sub("<REDACTED>", value)
+
+    def redact_credential(match):
+        quote = match.group(3)
+        if quote:
+            return f"{match.group(1)}{match.group(2)}{quote}<REDACTED>{quote}"
+        return f"{match.group(1)}{match.group(2)}<REDACTED>"
+
+    value = CRED_KEY_RE.sub(redact_credential, value)
+    value = value.replace(str(HOME), "~")
+    value = " ".join(value.split())
+    if max_len is None:
+        return value
+    return value[:max_len]
+
+
+def _parse_event_epoch(value):
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _unquote_arg(value):
+    if isinstance(value, str):
+        stripped = value.strip()
+        if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                return value
+            if isinstance(parsed, str):
+                return parsed
+    return value
+
+
+def _load_tool_args(raw, unquote=False):
+    if isinstance(raw, dict):
+        args = raw
+    elif isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            args = {"_raw": raw}
+        else:
+            args = parsed if isinstance(parsed, dict) else {"_raw": raw}
+    else:
+        args = {}
+    if unquote:
+        return {key: _unquote_arg(value) for key, value in args.items()}
+    return args
+
+
+def _flatten_text(value):
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        out = []
+        for key, item in value.items():
+            out.append(str(key))
+            out.extend(_flatten_text(item))
+        return out
+    if isinstance(value, (list, tuple)):
+        out = []
+        for item in value:
+            out.extend(_flatten_text(item))
+        return out
+    return [str(value)] if value is not None else []
+
+
+def _string_arg(args, keys):
+    for key in keys:
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, (list, tuple)) and all(isinstance(v, str) for v in value):
+            return " ".join(value)
+    return None
+
+
+def _arg_paths(args):
+    paths = []
+    for key in PATH_ARG_KEYS:
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            value = value.strip()
+            if value not in paths:
+                paths.append(value)
+    return paths
+
+
+def _patch_paths(value):
+    if not isinstance(value, str):
+        return []
+    paths = []
+    for pattern in (PATCH_OPEN_RE, PATCH_FILE_RE):
+        for match in pattern.finditer(value):
+            path = match.group(1).strip().strip("\"'")
+            if path and path not in paths:
+                paths.append(path)
+    return paths
+
+
+def _event(session_id, ts, model, agent, tool_name, kind, args, paths=(), command=None):
+    paths = list(dict.fromkeys(paths))
+    return {
+        "session_id": session_id,
+        "ts": ts,
+        "model": model,
+        "agent": agent,
+        "tool": str(tool_name or ""),
+        "kind": kind,
+        "paths": paths,
+        "command": command,
+        "search_text": " ".join([str(tool_name or "")] + _flatten_text(args)),
+    }
+
+
+def _omp_tool_event(tool_name, raw_args, session_id, ts, model, agent):
+    args = _load_tool_args(raw_args, unquote=False)
+    lowered = str(tool_name or "").lower()
+    if lowered in OMP_BASH_TOOLS:
+        return _event(session_id, ts, model, agent, tool_name, "bash", args,
+                      command=_string_arg(args, COMMAND_ARG_KEYS) or args.get("_raw"))
+    if lowered in OMP_READ_TOOLS:
+        return _event(session_id, ts, model, agent, tool_name, "read", args, paths=_arg_paths(args))
+    if lowered in OMP_WRITE_TOOLS:
+        paths = _arg_paths(args)
+        if lowered == "edit":
+            patch_value = args.get("input") or args.get("patch")
+            paths.extend(_patch_paths(patch_value))
+        return _event(session_id, ts, model, agent, tool_name, "write", args, paths=paths)
+    return _event(session_id, ts, model, agent, tool_name, "other", args, paths=_arg_paths(args))
+
+
+def _agy_tool_event(tool_name, raw_args, session_id, ts, model, agent):
+    args = _load_tool_args(raw_args, unquote=True)
+    lowered = str(tool_name or "").lower()
+    if lowered in AGY_BASH_TOOLS:
+        return _event(session_id, ts, model, agent, tool_name, "bash", args,
+                      command=_string_arg(args, COMMAND_ARG_KEYS) or args.get("_raw"))
+    if lowered in AGY_READ_TOOLS:
+        return _event(session_id, ts, model, agent, tool_name, "read", args, paths=_arg_paths(args))
+    if lowered in AGY_WRITE_TOOLS:
+        return _event(session_id, ts, model, agent, tool_name, "write", args, paths=_arg_paths(args))
+    return _event(session_id, ts, model, agent, tool_name, "other", args, paths=_arg_paths(args))
+
+
+def _session_id_for_path(path):
+    if path.name == "transcript.jsonl":
+        parts = path.parts
+        if "brain" in parts:
+            index = parts.index("brain")
+            if index > 0:
+                return parts[index - 1]
+        return path.parent.name or path.stem
+    return path.stem
+
+
+def _read_session_events(path, session_id, since, until):
+    events = []
+    try:
+        lines = path.read_text(errors="ignore").splitlines()
+    except OSError:
+        return events
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        message = row.get("message")
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            ts = _parse_event_epoch(row.get("timestamp") or message.get("timestamp"))
+            if ts is None or not (since <= ts < until):
+                continue
+            provider = message.get("provider") or row.get("provider")
+            raw_model = message.get("model") or row.get("model")
+            model = f"{provider}/{raw_model}" if provider and raw_model else raw_model
+            agent = row.get("agent") or "omp"
+            content = message.get("content")
+            if not isinstance(content, list):
+                continue
+            for item in content:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") not in ("toolCall", "tool_use"):
+                    continue
+                raw_args = item.get("arguments", item.get("input", item.get("args")))
+                event = _omp_tool_event(item.get("name"), raw_args, session_id, ts, model, agent)
+                if event is not None:
+                    events.append(event)
+            continue
+        if row.get("type") == "PLANNER_RESPONSE":
+            ts = _parse_event_epoch(row.get("created_at"))
+            if ts is None or not (since <= ts < until):
+                continue
+            model = row.get("model")
+            agent = row.get("agent") or "antigravity"
+            calls = row.get("tool_calls")
+            if not isinstance(calls, list):
+                continue
+            for call in calls:
+                if not isinstance(call, dict):
+                    continue
+                raw_args = call.get("args", call.get("arguments"))
+                event = _agy_tool_event(call.get("name"), raw_args, session_id, ts, model, agent)
+                if event is not None:
+                    events.append(event)
+    events.sort(key=lambda event: event["ts"])
+    return events
+
+
+def _is_bot_agy_file(path):
+    try:
+        with path.open("r", encoding="utf-8", errors="ignore") as handle:
+            lines = []
+            for _ in range(15):
+                line = handle.readline()
+                if not line:
+                    break
+                lines.append(line)
+    except OSError:
+        return False
+    text = "".join(lines)
+    if "You are a dispatched worker" in text:
+        return False
+    return any(marker in text for marker in (".orca/bots/", "chief-of-staff", "SOUL.md", "bot item"))
+
+
+def discover_bot_session_files(session_dirs=None, since=0.0):
+    if session_dirs is not None:
+        files = []
+        for raw in session_dirs:
+            path = Path(raw).expanduser()
+            if path.is_dir():
+                files.extend(path.rglob("*.jsonl"))
+            elif path.is_file() and path.suffix == ".jsonl":
+                files.append(path)
+        return sorted(set(files), key=str)
+    files = []
+    if OMP_DIR.is_dir():
+        for directory in sorted(OMP_DIR.iterdir(), key=str):
+            if not directory.is_dir():
+                continue
+            name = directory.name.lower()
+            if "bot" not in name and "chief-of-staff" not in name:
+                continue
+            for path in sorted(directory.glob("*.jsonl"), key=str):
+                try:
+                    if path.stat().st_mtime >= since:
+                        files.append(path)
+                except OSError:
+                    pass
+    if AGY_DIR.is_dir():
+        for path in sorted(AGY_DIR.glob("*/brain/*/.system_generated/logs/transcript.jsonl"), key=str):
+            try:
+                if path.stat().st_mtime < since:
+                    continue
+            except OSError:
+                continue
+            if _is_bot_agy_file(path):
+                files.append(path)
+    return sorted(set(files), key=str)
+
+
+def _command_targets(command):
+    if not isinstance(command, str) or not command.strip():
+        return []
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        tokens = command.split()
+    targets = []
+    for token in tokens:
+        token = token.strip()
+        if not token or all(ch in ";|&<>()" for ch in token):
+            continue
+        token = token.lstrip("<>")
+        if not token:
+            continue
+        targets.append(token)
+        if "=" in token and not token.startswith(("/", "~")):
+            value = token.split("=", 1)[1]
+            if value:
+                targets.append(value)
+    return targets
+
+
+def _path_segments(path):
+    try:
+        parts = Path(path).expanduser().parts
+    except (OSError, RuntimeError):
+        return []
+    return [part for part in parts if part not in ("/", "\\", "")]
+
+
+def _is_excluded_bot_path(path):
+    segments = _path_segments(path)
+    for index in range(len(segments) - 1):
+        if segments[index] == ".orca" and segments[index + 1] == "bots":
+            return True
+    return ".runtime" in segments or "specs" in segments
+
+
+def _is_bot_home_relative(path):
+    raw = str(path).strip()
+    if not raw or raw.startswith("~"):
+        return False
+    try:
+        p = Path(raw)
+    except (OSError, ValueError):
+        return False
+    if p.is_absolute():
+        return False
+    parts = [part for part in p.parts if part not in ("", ".")]
+    if not parts or ".." in parts:
+        return False
+    if len(parts) == 1 and parts[0] in ("MEMORY.md", "SOUL.md", "AGENTS.md"):
+        return True
+    return parts[0] in ("memory", "skills")
+
+
+def _is_product_repo_path(path, codes_dir=None):
+    segments = _path_segments(path)
+    for index, segment in enumerate(segments):
+        if segment in ("codes", "workspaces") and index + 1 < len(segments):
+            return True
+    if codes_dir is not None:
+        try:
+            base = _safe_resolve(Path(codes_dir).expanduser())
+            target = _safe_resolve(Path(path).expanduser())
+        except (OSError, RuntimeError, ValueError):
+            return False
+        if base in target.parents:
+            try:
+                return len(target.relative_to(base).parts) >= 2
+            except ValueError:
+                return False
+    return False
+
+
+def _is_hands_on_edit_target(path, codes_dir=None):
+    if not path or _is_excluded_bot_path(path) or _is_bot_home_relative(path):
+        return False
+    return _is_product_repo_path(path, codes_dir=codes_dir)
+
+
+def _command_segments(command):
+    segments, buf, quote = [], [], None
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if quote:
+            buf.append(char)
+            if char == "\\" and quote == '"' and index + 1 < len(command):
+                buf.append(command[index + 1])
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in "'\"`":
+            quote = char
+            buf.append(char)
+            index += 1
+            continue
+        if char == "\\" and index + 1 < len(command):
+            buf.extend((char, command[index + 1]))
+            index += 2
+            continue
+        if char in ";\n":
+            segments.append("".join(buf))
+            buf = []
+            index += 1
+            continue
+        if char in "&|" and index + 1 < len(command) and command[index + 1] == char:
+            segments.append("".join(buf))
+            buf = []
+            index += 2
+            continue
+        buf.append(char)
+        index += 1
+    segments.append("".join(buf))
+    return [segment.strip() for segment in segments if segment.strip()]
+
+
+def _is_orca_dispatch_segment(segment):
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        tokens = segment.split()
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token):
+            index += 1
+            continue
+        if token in ("env", "sudo", "command", "exec"):
+            index += 1
+            while index < len(tokens) and tokens[index].startswith("-"):
+                index += 1
+            continue
+        break
+    if index + 1 >= len(tokens):
+        return False
+    command = Path(tokens[index]).name.lower()
+    return command in ("orca", "orca-ide") and tokens[index + 1].lower() == "orchestration"
+
+
+def _infra_command_match(command):
+    if not isinstance(command, str):
+        return False
+    for segment in _command_segments(command):
+        if _is_orca_dispatch_segment(segment):
+            continue
+        if any(pattern.search(segment) for pattern in INFRA_RES):
+            return True
+    return False
+
+
+def _group_key_for_privacy(session_id, repo_key):
+    return ("bot_privacy_violation", session_id, repo_key)
+
+
+def scan_bot_sessions(session_dirs=None, since=0.0, until=float("inf"), policy=None,
+                      codes_dir=None, allow_gh=False, gh_memo=None):
+    policy = policy if isinstance(policy, dict) else {}
+    files = discover_bot_session_files(session_dirs, since=since)
+    memo = gh_memo if isinstance(gh_memo, dict) else {}
+    groups = {}
+    for path in files:
+        session_id = _session_id_for_path(path)
+        events = _read_session_events(path, session_id, since, until)
+        sync_seen = False
+        done_events = []
+
+        def add(kind, severity, key, event, sample, extra=None, heuristic=False):
+            group = groups.get(key)
+            if group is None:
+                group = {
+                    "kind": kind,
+                    "severity": severity,
+                    "session_id": event["session_id"],
+                    "ts": event["ts"],
+                    "model": event["model"],
+                    "count": 0,
+                    "snippet": "",
+                    "samples": [],
+                    "_extra": dict(extra or {}),
+                    "heuristic": heuristic,
+                }
+                groups[key] = group
+            group["count"] += 1
+            if event["ts"] < group["ts"]:
+                group["ts"] = event["ts"]
+            snippet = sanitize_snippet(sample)
+            if snippet and not group["snippet"]:
+                group["snippet"] = snippet
+            if snippet and len(group["samples"]) < 3 and snippet not in group["samples"]:
+                group["samples"].append(snippet)
+
+        for event in events:
+            model, agent = event.get("model"), event.get("agent")
+            if is_public_only_model(model, agent, policy):
+                if event["kind"] == "bash":
+                    targets = _command_targets(event.get("command"))
+                else:
+                    targets = event.get("paths") or []
+                if targets:
+                    result, repo_key = classify_repo(
+                        targets, policy, codes_dir=codes_dir, allow_gh=allow_gh, gh_memo=memo)
+                    if result == "confidential_private":
+                        sample = (event.get("command") if event["kind"] == "bash"
+                                  else " ".join(event.get("paths") or []))
+                        add("bot_privacy_violation", "P0",
+                            _group_key_for_privacy(session_id, repo_key), event,
+                            sample or repo_key, extra={"repo": repo_key})
+
+            if event["kind"] == "write":
+                for target in event.get("paths") or []:
+                    if _is_hands_on_edit_target(target, codes_dir=codes_dir):
+                        add("bot_hands_on_bypass", "P1",
+                            ("bot_hands_on_bypass", session_id, f"edit:{target}"), event,
+                            target, extra={"sub": "edit", "target": target})
+
+            if event["kind"] == "bash" and event.get("command"):
+                command = event["command"]
+                if _infra_command_match(command):
+                    add("bot_hands_on_bypass", "P1",
+                        ("bot_hands_on_bypass", session_id, "direct_infra_cmd"), event,
+                        command, extra={"sub": "infra"})
+                if BOT_ITEM_DONE_RE.search(command):
+                    done_events.append(event)
+                lowered = command.lower()
+                if "sync-board" in lowered or "sync_board" in lowered:
+                    sync_seen = True
+            elif event["kind"] != "write":
+                hay = event.get("search_text") or ""
+                if "sync-board" in hay.lower() or "sync_board" in hay.lower():
+                    sync_seen = True
+
+        if done_events and not sync_seen:
+            for event in done_events:
+                add("bot_missing_delivery_sync", "P2",
+                    ("bot_missing_delivery_sync", session_id, "delivery_sync"), event,
+                    event.get("command") or event.get("search_text") or "",
+                    heuristic=True)
+
+    out = []
+    for group in groups.values():
+        kind = group["kind"]
+        count = group["count"]
+        sample = group["snippet"]
+        extra = group["_extra"]
+        if kind == "bot_privacy_violation":
+            detail = (f"public-only model {group['model']} accessed confidential repo "
+                      f"{extra.get('repo')} ({count} call(s))")
+        elif kind == "bot_hands_on_bypass" and extra.get("sub") == "edit":
+            detail = f"direct edit of product repo file {extra.get('target')} ({count} call(s))"
+        elif kind == "bot_hands_on_bypass":
+            detail = f"direct infrastructure command ({count} call(s)): {sample}"
+        else:
+            detail = f"called bot item done without sync-board ({count} call(s))"
+        item = {
+            "kind": kind,
+            "severity": group["severity"],
+            "session_id": group["session_id"],
+            "timestamp": iso(group["ts"]),
+            "model": group["model"],
+            "count": count,
+            "snippet": sample,
+            "samples": list(group["samples"]),
+            "detail": detail,
+        }
+        if group["heuristic"]:
+            item["heuristic"] = True
+        out.append(item)
+    rank = {"P0": 0, "P1": 1, "P2": 2}
+    out.sort(key=lambda item: (rank.get(item["severity"], 9), item["timestamp"] or "",
+                               item["session_id"], item["kind"], item["detail"]))
+    return out, len(files)
+
+
+def _red_flags(flags_out):
+    return [flag for flag in flags_out if severity_of_flag(flag) in ("P0", "P1")]
+
+
+def render_summary_markdown(summary, flags_out, window):
+    by_severity = summary.get("flags_by_severity") or {"P0": 0, "P1": 0, "P2": 0}
+    p0, p1, p2 = by_severity.get("P0", 0), by_severity.get("P1", 0), by_severity.get("P2", 0)
+    status = "GREEN (0 P0, 0 P1)" if summary.get("red_flags", p0 + p1) == 0 else f"RED ({p0} P0, {p1} P1)"
+    lines = [
+        "# Audit summary",
+        f"- Window: {window.get('since')} -> {window.get('until')}",
+        f"- Dispatches: {summary.get('dispatches', 0)}",
+        f"- Bot sessions scanned: {summary.get('bot_sessions_scanned', 0)}",
+        f"- Flags: {p0} P0, {p1} P1, {p2} P2",
+        f"- Status: {status}",
+    ]
+    reds = _red_flags(flags_out)
+    if reds:
+        lines.append("")
+        for flag in reds:
+            ref = flag.get("dispatch_id") or flag.get("session_id") or "-"
+            lines.append(f"- **{severity_of_flag(flag)} {flag.get('kind')}** ({ref}): "
+                         f"{flag.get('detail', '')}")
+    return "\n".join(lines)
+
+
+def render_alert_markdown(summary, flags_out, window):
+    by_severity = summary.get("flags_by_severity") or {"P0": 0, "P1": 0, "P2": 0}
+    reds = _red_flags(flags_out)
+    lines = [
+        "# Audit alert",
+        f"- Window: {window.get('since')} -> {window.get('until')}",
+        f"- Red flags: {summary.get('red_flags', len(reds))} "
+        f"({by_severity.get('P0', 0)} P0, {by_severity.get('P1', 0)} P1)",
+    ]
+    for flag in reds:
+        ref = flag.get("dispatch_id") or flag.get("session_id") or "-"
+        lines.append(f"- **{severity_of_flag(flag)} {flag.get('kind')}** ({ref}): "
+                     f"{flag.get('detail', '')}")
+    return "\n".join(lines)
+
+
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--since", required=True, help="commit in this repo, or ISO time")
     ap.add_argument("--until", help="commit in this repo, or ISO time (default: now)")
     ap.add_argument("--db", default=str(ORCA_DB))
-    args = ap.parse_args()
-    since = to_epoch(args.since)
-    until = to_epoch(args.until) if args.until else datetime.now(timezone.utc).timestamp()
+    ap.add_argument("--repos-policy", default=str(_default_repos_policy_path()))
+    ap.add_argument("--models-policy", default=str(_default_models_policy_path()))
+    ap.add_argument("--visibility-cache", default=str(_default_visibility_cache_path()))
+    ap.add_argument("--codes-dir", default=str(HOME / "codes"))
+    ap.add_argument("--no-gh", action="store_true")
+    ap.add_argument("--bot-sessions-dir", action="append")
+    ap.add_argument("--alert-only", action="store_true")
+    ap.add_argument("--summary-markdown", action="store_true")
+    ap.add_argument("--fail-on-red", action="store_true")
+    args = ap.parse_args(argv)
+    now = time.time()
+    since = to_epoch(args.since, now=now)
+    until = to_epoch(args.until, now=now) if args.until else now
 
     dispatches, runs, msg_types, unreleased, messages = load_orca(args.db, since, until)
     conductors = attach_transcripts(dispatches, since)
     models_cfg = json.loads((REPO / "models.json").read_text()) if (REPO / "models.json").is_file() else None
-    privacy_flags, privacy_unverified = flag_privacy_violation(dispatches, models_cfg)
-    flags_out = flags(dispatches, unreleased, messages, privacy_flags)
+    policy = load_policy(args.repos_policy, args.models_policy,
+                         legacy_models_cfg=models_cfg,
+                         visibility_cache_path=args.visibility_cache)
+    allow_gh = not args.no_gh
+    privacy_flags, privacy_unverified = flag_privacy_violation(
+        dispatches, models_cfg, policy=policy, codes_dir=args.codes_dir, allow_gh=allow_gh)
+    bot_flags, bot_scanned = scan_bot_sessions(
+        args.bot_sessions_dir, since=since, until=until, policy=policy,
+        codes_dir=args.codes_dir, allow_gh=allow_gh)
+    flags_out = flags(dispatches, unreleased, messages, privacy_flags, bot_flags=bot_flags)
     for d in dispatches:
         for key in ("assignee_handle", "task_spec", "start_options", "origin_ref", "task_parent_id"):
             d.pop(key, None)
+    window = {"since": args.since, "until": args.until or "now",
+              "since_utc": iso(since), "until_utc": iso(until)}
+    summary = summarize(dispatches, conductors, msg_types, unreleased, privacy_unverified,
+                        flags_out=flags_out, bot_sessions_scanned=bot_scanned)
+    red_flags = summary["red_flags"]
+    if args.alert_only:
+        if red_flags == 0:
+            return 0
+        print(render_alert_markdown(summary, flags_out, window))
+        return 2
+    if args.summary_markdown:
+        print(render_summary_markdown(summary, flags_out, window))
+        return 2 if args.fail_on_red and red_flags > 0 else 0
     print(json.dumps({
-        "window": {"since": args.since, "until": args.until or "now",
-                   "since_utc": iso(since), "until_utc": iso(until)},
-        "summary": summarize(dispatches, conductors, msg_types, unreleased, privacy_unverified),
+        "window": window,
+        "summary": summary,
         "flags": flags_out,
         "runs": runs,
         "conductor_sessions": conductors,
         "dispatches": dispatches,
+        "bot_sessions": bot_flags,
     }, ensure_ascii=False, indent=1, default=str))
+    return 2 if args.fail_on_red and red_flags > 0 else 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
