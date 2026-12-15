@@ -408,7 +408,8 @@ def attach_transcripts(dispatches, since):
 
 
 def summarize(dispatches, conductors, msg_types, unreleased, privacy_unverified=0,
-              flags_out=(), bot_sessions_scanned=0, policy_status=None):
+              flags_out=(), bot_sessions_scanned=0, policy_status=None,
+              bot_privacy_unverified=0):
     def add(acc, tokens):
         for k, v in (tokens or {}).items():
             if v is not None:
@@ -455,7 +456,8 @@ def summarize(dispatches, conductors, msg_types, unreleased, privacy_unverified=
         "retries": sum(1 for d in dispatches if d["retry_of"]),
         "messages": msg_types,
         "remote_dispatches": sum(1 for d in dispatches if d.get("source") == "remote"),
-        "privacy_unverified": privacy_unverified,
+        "privacy_unverified": privacy_unverified + bot_privacy_unverified,
+        "bot_privacy_unverified": bot_privacy_unverified,
         "tokens_by_role": by_role,
         "tokens_by_agent_model": by_model,
         "no_transcript": sum(1 for d in dispatches
@@ -765,29 +767,38 @@ def _policy_load_error_flags(policy):
     return out
 
 
-def _model_matches(model, allowed):
-    allowed = allowed or ()
-    if not allowed:
+def _model_pairs_match(left, right):
+    left = str(left).strip().lower()
+    right = str(right).strip().lower()
+    if not left or not right:
         return False
-    model_str = str(model)
-    variants = {model_str, model_str.strip()}
-    if "/" in model_str:
-        variants.add(model_str.rsplit("/", 1)[1])
-    for entry in allowed:
-        entry_str = str(entry)
-        if entry_str in variants:
-            return True
-        if "/" in entry_str and entry_str.rsplit("/", 1)[1] in variants:
-            return True
-    return False
+    left_slash, right_slash = "/" in left, "/" in right
+    if left_slash and right_slash:
+        return left == right
+    if not left_slash and not right_slash:
+        return left == right
+    qualified, bare = (left, right) if left_slash else (right, left)
+    return qualified.rsplit("/", 1)[1] == bare
+
+
+def _model_exact(model, allowed):
+    model_str = str(model).strip().lower()
+    return any(model_str == str(entry).strip().lower() for entry in (allowed or ()))
+
+
+def _model_matches(model, allowed):
+    return any(_model_pairs_match(model, entry) for entry in (allowed or ()))
 
 
 def is_public_only_model(model, agent, policy):
     policy = policy if isinstance(policy, dict) else {}
     if model is not None:
+        public_models = policy.get("public_models")
+        if _model_exact(model, public_models):
+            return True
         if _model_matches(model, policy.get("all_repo_models")):
             return False
-        if _model_matches(model, policy.get("public_models")):
+        if _model_matches(model, public_models):
             return True
         lowered = str(model).lower()
         return lowered.startswith("opencode-go/") or "deepseek" in lowered
@@ -1154,19 +1165,25 @@ HOME_PATH_RE = re.compile(r"(?:/home/|/Users/)[^/\s\"'`]+")
 GH_TOKEN_RE = re.compile(r"\bgh[pousr]_[A-Za-z0-9]+\b")
 SK_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_-]+")
 JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
+CRED_KEY_BODY = (
+    r"[A-Za-z0-9_-]*?"
+    r"(?:TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|ACCESS[_-]?KEY|SECRET[_-]?KEY|"
+    r"PRIVATE[_-]?KEY|AUTHORIZATION|BEARER|COOKIE)"
+    r"[A-Za-z0-9_-]*"
+)
 CRED_KEY_RE = re.compile(
     r"""(?P<keyquote>["']?)"""
     r"""(?<![A-Za-z0-9_])"""
-    r"""(?P<key>(?:[A-Za-z0-9]+[_-])*(?:API_?KEY|PASSWORD|AUTHORIZATION|PASSWD|COOKIE|SECRET|TOKEN|BEARER|KEY))"""
+    r"""(?P<key>""" + CRED_KEY_BODY + r""")"""
     r"""(?![A-Za-z0-9_])(?P=keyquote)"""
-    r"""(?P<sep>\s*(?:=|:)?\s*)"""
+    r"""(?P<sep>\s*[:=]\s*)"""
     r"""(?:(?:Bearer|Basic)\s+)?"""
-    r"""(?:"(?P<dqval>[^"\n]*)"|'(?P<sqval>[^'\n]*)'|(?P<uval>[^\s"'&;,}\]]+))""",
+    r"""(?:"(?P<dqval>(?:\\.|[^"\\\n])*)"|'(?P<sqval>(?:\\.|[^'\\\n])*)'|(?P<uval>[^\s"'&;,}\]]+))""",
     re.I,
 )
 BASIC_AUTH_FLAG_RE = re.compile(
-    r"""(?<!\S)(-u|--user)(\s+|=)(["']?)([^\s"'`]+:[^\s"'`]+)\3""",
-    re.I,
+    r"""(?<!\S)(?:(?P<long>--user)(?P<long_sep>\s+|=)|(?P<short>-u)(?P<short_sep>\s+|=)?)"""
+    r"""(?P<quote>["']?)(?P<cred>[^\s"'`;&|]+:[^\s"'`;&|]+)(?P=quote)""",
 )
 EVAL_MUTATION_RE = re.compile(
     r"\bcommit\s*(?:\.|\()|\bwriteFile\b|\bwrite\s*\(|\bsave\s*\(", re.I)
@@ -1232,7 +1249,13 @@ def sanitize_snippet(text, max_len=160):
         return (f"{keyquote}{match.group('key')}{keyquote}"
                 f"{match.group('sep')}{redacted}")
 
-    value = BASIC_AUTH_FLAG_RE.sub(r"\1\2\3<REDACTED>\3", value)
+    def redact_basic_auth(match):
+        prefix = (match.group("long") or match.group("short"))
+        prefix += match.group("long_sep") or match.group("short_sep") or ""
+        quote = match.group("quote") or ""
+        return f"{prefix}{quote}<REDACTED>{quote}"
+
+    value = BASIC_AUTH_FLAG_RE.sub(redact_basic_auth, value)
     value = CRED_KEY_RE.sub(redact_credential, value)
     value = value.replace(str(HOME), "~")
     value = HOME_PATH_RE.sub("~", value)
@@ -1570,6 +1593,18 @@ def _command_targets(command):
     return targets
 
 
+def _is_repo_like_target(target):
+    if not isinstance(target, str):
+        return False
+    raw = target.strip()
+    if not raw:
+        return False
+    if raw.startswith(("name:", "~", "/", "./", "../")):
+        return True
+    parts = [part for part in raw.replace("\\", "/").split("/") if part]
+    return any(part in ("codes", "workspaces") for part in parts[:-1])
+
+
 def _path_segments(path):
     try:
         parts = _expanduser(path).parts
@@ -1683,10 +1718,21 @@ def _command_segments(command):
             else:
                 index += 1
             continue
-        if char == "&" and index + 1 < len(command) and command[index + 1] == "&":
+        if char == "&":
+            next_char = command[index + 1] if index + 1 < len(command) else ""
+            prev_char = command[index - 1] if index > 0 else ""
+            if next_char == "&":
+                segments.append("".join(buf))
+                buf = []
+                index += 2
+                continue
+            if prev_char in (">", "<") or next_char == ">":
+                buf.append(char)
+                index += 1
+                continue
             segments.append("".join(buf))
             buf = []
-            index += 2
+            index += 1
             continue
         buf.append(char)
         index += 1
@@ -1940,14 +1986,16 @@ def _scan_bot_sessions(session_dirs=None, since=0.0, until=float("inf"), policy=
     for path in files:
         session_id = _session_id_for_path(path)
         events, fmt, models_seen = _read_session_events(path, session_id, since, until)
-        session_records.append({
+        session_record = {
             "_raw_session_id": session_id,
             "session_id": sanitize_snippet(session_id, max_len=None),
             "format": fmt,
             "path": sanitize_snippet(str(path), max_len=None),
             "models_seen": [sanitize_snippet(model_id, max_len=None) for model_id in models_seen],
             "tool_calls_in_window": len(events),
-        })
+            "unverified_targets": 0,
+        }
+        session_records.append(session_record)
         last_sync_ts = None
         last_done_ts = None
         done_events = []
@@ -1994,6 +2042,9 @@ def _scan_bot_sessions(session_dirs=None, since=0.0, until=float("inf"), policy=
                         add("bot_privacy_violation", "P0",
                             _group_key_for_privacy(session_id, repo_key), event,
                             sample or repo_key, extra={"repo": repo_key})
+                    elif result == "unknown" and any(
+                            _is_repo_like_target(target) for target in targets):
+                        session_record["unverified_targets"] += 1
 
             edit_targets = []
             if event["kind"] == "write":
@@ -2077,6 +2128,7 @@ def _scan_bot_sessions(session_dirs=None, since=0.0, until=float("inf"), policy=
             "models_seen": record["models_seen"],
             "tool_calls_in_window": record["tool_calls_in_window"],
             "violations_count": violation_counts.get(record["_raw_session_id"], 0),
+            "unverified_targets": record["unverified_targets"],
         })
     return out, sessions
 
@@ -2172,6 +2224,8 @@ def main(argv=None):
     bot_flags, bot_sessions = _scan_bot_sessions(
         args.bot_sessions_dir, since=since, until=until, policy=policy,
         codes_dir=args.codes_dir, allow_gh=allow_gh, gh_memo=gh_memo)
+    bot_privacy_unverified = sum(int(session.get("unverified_targets") or 0)
+                                 for session in bot_sessions)
     policy_flags = _policy_load_error_flags(policy)
     flags_out = flags(dispatches, unreleased, messages, privacy_flags, bot_flags=bot_flags,
                       policy_flags=policy_flags)
@@ -2182,7 +2236,8 @@ def main(argv=None):
               "since_utc": iso(since), "until_utc": iso(until)}
     summary = summarize(dispatches, conductors, msg_types, unreleased, privacy_unverified,
                         flags_out=flags_out, bot_sessions_scanned=len(bot_sessions),
-                        policy_status=policy.get("policy_status"))
+                        policy_status=policy.get("policy_status"),
+                        bot_privacy_unverified=bot_privacy_unverified)
     red_flags = summary["red_flags"]
     if args.alert_only:
         if red_flags == 0:

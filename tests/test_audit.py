@@ -816,6 +816,21 @@ class PolicySSOTTests(unittest.TestCase):
             self.assertEqual(audit.classify_repo(["acme/GhostRepo"], public_policy,
                                                  allow_gh=False), ("unknown", None))
 
+    def test_model_matching_respects_provider_boundaries(self):
+        policy = {
+            "all_repo_models": {"providerA/gpt-x"},
+            "public_models": {"providerB/gpt-x"},
+            "public_agents": set(),
+        }
+        self.assertTrue(audit.is_public_only_model("providerB/gpt-x", None, policy))
+        self.assertFalse(audit.is_public_only_model("providerA/gpt-x", None, policy))
+        bare_policy = {
+            "all_repo_models": set(),
+            "public_models": {"providerB/gpt-x"},
+            "public_agents": set(),
+        }
+        self.assertTrue(audit.is_public_only_model("gpt-x", None, bare_policy))
+
 
 class BotAuditTests(unittest.TestCase):
     def setUp(self):
@@ -992,6 +1007,35 @@ class BotAuditTests(unittest.TestCase):
         self.assertEqual(spec_hands[0]["severity"], "P1")
         self.assertIn(str(self.root / "codes" / "Product" / "specs" / "spec.md"),
                       spec_hands[0]["detail"])
+
+    def test_bot_background_ampersand_splits_commands_and_preserves_redirections(self):
+        self.assertEqual(audit._command_segments("echo hi & kubectl apply -f x"),
+                         ["echo hi", "kubectl apply -f x"])
+        self.assertEqual(audit._command_segments("cmd 2>&1"), ["cmd 2>&1"])
+        self.assertEqual(audit._command_segments("cmd &> out &>> more 2>&1 <&0"),
+                         ["cmd &> out &>> more 2>&1 <&0"])
+        product_file = self.root / "codes" / "Product" / "a.py"
+        self.omp_file("omp-bg.jsonl", [
+            ("2026-01-01T00:00:01Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": "echo hi & kubectl apply -f x"}}]),
+            ("2026-01-01T00:00:02Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": f'echo hi & sed -i "s/a/b/" {product_file}'}}]),
+        ])
+        self.omp_file("omp-bg-safe.jsonl", [
+            ("2026-01-01T00:00:03Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": "echo hi 2>&1"}}]),
+        ])
+        findings, _ = self.scan()
+        hands = [item for item in findings if item["kind"] == "bot_hands_on_bypass"]
+        bg_hands = [item for item in hands if item["session_id"] == "omp-bg"]
+        self.assertEqual(len(bg_hands), 2)
+        self.assertTrue(all(item["severity"] == "P1" for item in bg_hands))
+        self.assertTrue(any(str(product_file) in item["detail"] for item in bg_hands))
+        self.assertTrue(any("kubectl" in item["detail"] for item in bg_hands))
+        self.assertEqual([item for item in hands if item["session_id"] == "omp-bg-safe"], [])
 
     def test_bot_direct_infra_commands_and_orchestration_exclusion(self):
         self.omp_file("omp-infra.jsonl", [
@@ -1406,6 +1450,19 @@ class BotAuditTests(unittest.TestCase):
             self.assertNotIn(secret, out_variants)
         self.assertGreaterEqual(out_variants.count("<REDACTED>"), 8)
 
+    def test_sanitize_snippet_redacts_extended_credential_forms(self):
+        cases = (
+            ("curl -ualice:secret", "alice:secret"),
+            ("SECRET_KEY_BASE=supersecretvalue", "supersecretvalue"),
+            ("AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"),
+            ("DB_PASSWORD_ENC=encsecret", "encsecret"),
+            ("X-Api-Key-Header: mysecret", "mysecret"),
+        )
+        for text, secret in cases:
+            out = audit.sanitize_snippet(text, max_len=1000)
+            self.assertNotIn(secret, out)
+            self.assertIn("<REDACTED>", out)
+
 
 class RelativeTimeTests(unittest.TestCase):
     def test_relative_durations_parse_from_now(self):
@@ -1650,6 +1707,57 @@ class AuditCLIAlertTests(AuditFixture):
                 code, out = self.run_main(base_cli + ["--alert-only"])
                 self.assertEqual(code, 2, policy_name)
                 self.assertIn("policy_load_error", out)
+
+    def test_bot_privacy_unverified_tracks_unknown_repos(self):
+        write_fixture(
+            self.policies / "repos.local.yaml",
+            "\n".join([
+                "repos:",
+                '  "name:PublicRepo":',
+                "    visibility: public",
+                "",
+            ]),
+        )
+        write_fixture(
+            self.policies / "models.yaml",
+            "\n".join([
+                "plans:",
+                "  Cheap:",
+                "    agent: cheap",
+                "    allowed_repos: public_only",
+                "    models:",
+                "      - id: cheap-1",
+                "",
+            ]),
+        )
+        bots = self.root / "bots"
+        for name, path in (
+            ("unknown", self.root / "codes" / "UnknownRepo" / "notes.txt"),
+            ("known", self.root / "codes" / "PublicRepo" / "file.txt"),
+        ):
+            write_fixture(bots / f"{name}.jsonl", json.dumps({
+                "type": "message",
+                "timestamp": "2026-01-01T00:00:01Z",
+                "message": {
+                    "role": "assistant",
+                    "model": "cheap-1",
+                    "content": [
+                        {"type": "toolCall", "name": "read",
+                         "arguments": {"path": str(path)}},
+                    ],
+                },
+            }) + "\n")
+        db = self.connect()
+        db.commit()
+        db.close()
+        code, out = self.run_main(self.policy_args(bot_sessions_dir=bots))
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual(payload["summary"]["bot_privacy_unverified"], 1)
+        self.assertEqual(payload["summary"]["privacy_unverified"], 1)
+        sessions = {item["session_id"]: item for item in payload["bot_sessions"]}
+        self.assertEqual(sessions["unknown"]["unverified_targets"], 1)
+        self.assertEqual(sessions["known"]["unverified_targets"], 0)
 
     def test_missing_explicit_policies_emit_p1_and_exit_2(self):
         db = self.connect()
