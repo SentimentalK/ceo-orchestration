@@ -969,9 +969,12 @@ class BotAuditTests(unittest.TestCase):
                  "arguments": {"path": str(self.root / ".orca" / "bots" / "bot" / "MEMORY.md")}},
                 {"type": "toolCall", "name": "write",
                  "arguments": {"path": str(self.root / "codes" / "Product" / ".runtime" / "state")}},
-                {"type": "toolCall", "name": "write",
-                 "arguments": {"path": str(self.root / "codes" / "Product" / "specs" / "spec.md")}},
             ]),
+        ])
+        self.omp_file("omp-spec.jsonl", [
+            ("2026-01-01T00:00:06Z", "all-1", [
+                {"type": "toolCall", "name": "write",
+                 "arguments": {"path": str(self.root / "codes" / "Product" / "specs" / "spec.md")}}]),
         ])
         findings, _ = self.scan()
         hands = [item for item in findings if item["kind"] == "bot_hands_on_bypass"]
@@ -984,6 +987,11 @@ class BotAuditTests(unittest.TestCase):
         self.assertTrue(all(item["severity"] == "P1" for item in omp_hands))
         self.assertEqual(len([item for item in hands if item["session_id"] == "agy-hands"]), 2)
         self.assertEqual([item for item in hands if item["session_id"] == "omp-bot-home"], [])
+        spec_hands = [item for item in hands if item["session_id"] == "omp-spec"]
+        self.assertEqual(len(spec_hands), 1)
+        self.assertEqual(spec_hands[0]["severity"], "P1")
+        self.assertIn(str(self.root / "codes" / "Product" / "specs" / "spec.md"),
+                      spec_hands[0]["detail"])
 
     def test_bot_direct_infra_commands_and_orchestration_exclusion(self):
         self.omp_file("omp-infra.jsonl", [
@@ -1019,6 +1027,42 @@ class BotAuditTests(unittest.TestCase):
         self.assertIn("agy-infra", by_session)
         self.assertEqual(by_session["agy-infra"]["count"], 1)
 
+    def test_bot_missing_delivery_sync_requires_sync_after_done(self):
+        self.omp_file("omp-sync-after.jsonl", [
+            ("2026-01-01T00:00:01Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": "orca bot item done --id 1"}}]),
+            ("2026-01-01T00:00:02Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": "orca bot sync-board"}}]),
+        ])
+        self.omp_file("omp-sync-before.jsonl", [
+            ("2026-01-01T00:00:01Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": "orca bot sync-board"}}]),
+            ("2026-01-01T00:00:02Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": "orca bot item done --id 2"}}]),
+        ])
+        self.omp_file("omp-done-after-sync.jsonl", [
+            ("2026-01-01T00:00:01Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": "orca bot item done --id 3"}}]),
+            ("2026-01-01T00:00:02Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": "orca bot sync-board"}}]),
+            ("2026-01-01T00:00:03Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": "orca bot item done --id 4"}}]),
+        ])
+        findings, _ = self.scan()
+        missing = {item["session_id"]: item for item in findings
+                   if item["kind"] == "bot_missing_delivery_sync"}
+        self.assertNotIn("omp-sync-after", missing)
+        self.assertIn("omp-sync-before", missing)
+        self.assertEqual(missing["omp-sync-before"]["severity"], "P2")
+        self.assertIn("omp-done-after-sync", missing)
+
     def test_bot_missing_delivery_sync_is_heuristic(self):
         self.omp_file("omp-nosync.jsonl", [
             ("2026-01-01T00:00:01Z", "all-1", [
@@ -1050,6 +1094,31 @@ class BotAuditTests(unittest.TestCase):
         self.assertIn("sync-board", flag["detail"])
         self.assertNotIn("omp-sync", [item["session_id"] for item in missing])
         self.assertNotIn("agy-sync", [item["session_id"] for item in missing])
+
+    def test_bot_eval_mutating_product_path_triggers_p1(self):
+        product_dir = self.root / "codes" / "Product"
+        product_src = product_dir / "src" / "app.js"
+        self.omp_file("omp-eval-mutate.jsonl", [
+            ("2026-01-01T00:00:01Z", "all-1", [
+                {"type": "toolCall", "name": "eval",
+                 "arguments": {"code": f'repo: "{product_dir}"; await repo.commit("update")'}}]),
+            ("2026-01-01T00:00:02Z", "all-1", [
+                {"type": "toolCall", "name": "eval",
+                 "arguments": {"input": f'writeFile("{product_src}", "export default 1")'}}]),
+        ])
+        self.omp_file("omp-eval-safe.jsonl", [
+            ("2026-01-01T00:00:03Z", "all-1", [
+                {"type": "toolCall", "name": "eval",
+                 "arguments": {"code": f'readFile("{product_src}")'}}]),
+        ])
+        findings, _ = self.scan()
+        hands = [item for item in findings if item["kind"] == "bot_hands_on_bypass"]
+        mutate_hands = [item for item in hands if item["session_id"] == "omp-eval-mutate"]
+        self.assertEqual(len(mutate_hands), 2)
+        self.assertTrue(all(item["severity"] == "P1" for item in mutate_hands))
+        self.assertTrue(any(str(product_dir) in item["detail"] for item in mutate_hands))
+        self.assertTrue(any(str(product_src) in item["detail"] for item in mutate_hands))
+        self.assertEqual([item for item in hands if item["session_id"] == "omp-eval-safe"], [])
 
     def test_bot_privacy_omp_provider_model_file_path_and_eval(self):
         eval_path = self.root / "work" / "LifeOS"
@@ -1308,9 +1377,20 @@ class BotAuditTests(unittest.TestCase):
                 "ghp_abcdefghijklmnop sk-secret-123 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig "
                 "https://user:pass@example.com/path "
                 f"{fake_home}/codes/Repo/file.py\n\n  next")
+        variants = (
+            '{"token": "json-secret-1"} '
+            "'api_key': 'yaml-secret-2' "
+            "X-Api-Key: header-secret-3 "
+            "api-key=hyphen-secret-4 "
+            "AWS_SECRET_ACCESS_KEY=aws-secret-5 "
+            "SECRET_KEY=secret-key-6 "
+            "curl -u alice:basic-secret-7 "
+            "curl --user alice:basic-secret-8"
+        )
         with mock.patch.object(audit, "HOME", fake_home):
             out = audit.sanitize_snippet(text, max_len=1000)
             short = audit.sanitize_snippet("word " * 100, max_len=12)
+            out_variants = audit.sanitize_snippet(variants, max_len=1000)
         for secret in ("abc123", "p a s s", "jwt123", "ghp_abcdefghijklmnop",
                        "sk-secret-123", "eyJhbGciOiJIUzI1NiJ9", "user:pass"):
             self.assertNotIn(secret, out)
@@ -1320,6 +1400,11 @@ class BotAuditTests(unittest.TestCase):
         self.assertNotIn("\n", out)
         self.assertEqual(out.count("  "), 0)
         self.assertLessEqual(len(short), 12)
+        for secret in ("json-secret-1", "yaml-secret-2", "header-secret-3",
+                       "hyphen-secret-4", "aws-secret-5", "secret-key-6",
+                       "basic-secret-7", "basic-secret-8"):
+            self.assertNotIn(secret, out_variants)
+        self.assertGreaterEqual(out_variants.count("<REDACTED>"), 8)
 
 
 class RelativeTimeTests(unittest.TestCase):
@@ -1526,6 +1611,45 @@ class AuditCLIAlertTests(AuditFixture):
         self.assertEqual(payload["summary"]["policy_status"],
                          {"repos_policy": "ok", "models_policy": "ok"})
         self.assertTrue(any(flag["kind"] == "bot_privacy_violation" for flag in payload["flags"]))
+
+    def test_env_configured_missing_policy_emits_p1_and_exit_2(self):
+        db = self.connect()
+        db.commit()
+        db.close()
+        missing_repos = self.policies / "env-missing-repos.yaml"
+        missing_models = self.policies / "env-missing-models.yaml"
+        base_cli = [
+            "--db", str(self.db_path),
+            "--since", "1970-01-01T00:00:00Z",
+            "--until", "2030-01-01T00:00:00Z",
+            "--codes-dir", str(self.empty),
+            "--bot-sessions-dir", str(self.empty),
+            "--no-gh",
+        ]
+        for policy_name, env_key, missing_path in (
+            ("repos_policy", "AGENT_FLEET_REPOS_POLICY", missing_repos),
+            ("models_policy", "AGENT_FLEET_MODELS_POLICY", missing_models),
+        ):
+            env = {
+                "AGENT_FLEET_REPOS_POLICY": str(self.policies / "repos.local.yaml"),
+                "AGENT_FLEET_MODELS_POLICY": str(self.policies / "models.yaml"),
+                env_key: str(missing_path),
+            }
+            with mock.patch.dict(os.environ, env):
+                code, out = self.run_main(base_cli)
+                self.assertEqual(code, 0, policy_name)
+                payload = json.loads(out)
+                self.assertEqual(payload["summary"]["policy_status"][policy_name], "missing")
+                errors = [flag for flag in payload["flags"]
+                          if flag["kind"] == "policy_load_error"]
+                self.assertEqual(len(errors), 1, policy_name)
+                self.assertEqual(errors[0]["severity"], "P1")
+                self.assertEqual(errors[0]["policy"], policy_name)
+                code, out = self.run_main(base_cli + ["--fail-on-red"])
+                self.assertEqual(code, 2, policy_name)
+                code, out = self.run_main(base_cli + ["--alert-only"])
+                self.assertEqual(code, 2, policy_name)
+                self.assertIn("policy_load_error", out)
 
     def test_missing_explicit_policies_emit_p1_and_exit_2(self):
         db = self.connect()

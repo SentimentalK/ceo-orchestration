@@ -683,10 +683,16 @@ def _load_visibility_cache(path, statuses):
 def load_policy(repos_policy_path=None, models_policy_path=None, legacy_models_cfg=None,
                 visibility_cache_path=None, repos_policy_explicit=None,
                 models_policy_explicit=None):
-    explicit_repos = ((repos_policy_path is not None) if repos_policy_explicit is None
-                      else bool(repos_policy_explicit))
-    explicit_models = ((models_policy_path is not None) if models_policy_explicit is None
-                       else bool(models_policy_explicit))
+    if repos_policy_explicit is None:
+        explicit_repos = (repos_policy_path is not None
+                          or bool(os.environ.get("AGENT_FLEET_REPOS_POLICY")))
+    else:
+        explicit_repos = bool(repos_policy_explicit)
+    if models_policy_explicit is None:
+        explicit_models = (models_policy_path is not None
+                           or bool(os.environ.get("AGENT_FLEET_MODELS_POLICY")))
+    else:
+        explicit_models = bool(models_policy_explicit)
     repos_path = (_default_repos_policy_path() if repos_policy_path is None
                   else _expanduser(repos_policy_path))
     models_path = (_default_models_policy_path() if models_policy_path is None
@@ -1149,12 +1155,21 @@ GH_TOKEN_RE = re.compile(r"\bgh[pousr]_[A-Za-z0-9]+\b")
 SK_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_-]+")
 JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
 CRED_KEY_RE = re.compile(
-    r"\b((?:[A-Za-z0-9]+[_-])*(?:API_KEY|PASSWORD|AUTHORIZATION|PASSWD|COOKIE|SECRET|TOKEN|BEARER))\b"
-    r"(\s*(?:=|:)?\s*)"
-    r"(?:(?:Bearer|Basic)\s+)?"
-    r"(?:([\"'])([^\"']*)\3|([^\s\"'&;,]+))",
+    r"""(?P<keyquote>["']?)"""
+    r"""(?<![A-Za-z0-9_])"""
+    r"""(?P<key>(?:[A-Za-z0-9]+[_-])*(?:API_?KEY|PASSWORD|AUTHORIZATION|PASSWD|COOKIE|SECRET|TOKEN|BEARER|KEY))"""
+    r"""(?![A-Za-z0-9_])(?P=keyquote)"""
+    r"""(?P<sep>\s*(?:=|:)?\s*)"""
+    r"""(?:(?:Bearer|Basic)\s+)?"""
+    r"""(?:"(?P<dqval>[^"\n]*)"|'(?P<sqval>[^'\n]*)'|(?P<uval>[^\s"'&;,}\]]+))""",
     re.I,
 )
+BASIC_AUTH_FLAG_RE = re.compile(
+    r"""(?<!\S)(-u|--user)(\s+|=)(["']?)([^\s"'`]+:[^\s"'`]+)\3""",
+    re.I,
+)
+EVAL_MUTATION_RE = re.compile(
+    r"\bcommit\s*(?:\.|\()|\bwriteFile\b|\bwrite\s*\(|\bsave\s*\(", re.I)
 BOT_ITEM_DONE_RE = re.compile(r"\bbot\s+item\s+done\b", re.I)
 OMP_READ_TOOLS = {"read", "grep", "find"}
 OMP_WRITE_TOOLS = {"write", "edit"}
@@ -1195,7 +1210,6 @@ HELM_INFRA_RE = re.compile(
 SSH_INFRA_RE = re.compile(r"\bssh\b[^;&|\n]*?\b(?:k3s|kubectl|docker|systemctl|helm)\b", re.I)
 RCLONE_INFRA_RE = re.compile(
     r"\brclone\b[^;&|\n]*?\b(?:copy|sync|move|delete|purge)\b", re.I)
-INFRA_RES = (DOCKER_INFRA_RE, KUBECTL_INFRA_RE, HELM_INFRA_RE, SSH_INFRA_RE, RCLONE_INFRA_RE)
 
 
 def sanitize_snippet(text, max_len=160):
@@ -1208,11 +1222,17 @@ def sanitize_snippet(text, max_len=160):
     value = JWT_RE.sub("<REDACTED>", value)
 
     def redact_credential(match):
-        quote = match.group(3)
-        if quote:
-            return f"{match.group(1)}{match.group(2)}{quote}<REDACTED>{quote}"
-        return f"{match.group(1)}{match.group(2)}<REDACTED>"
+        if match.group("dqval") is not None:
+            redacted = '"<REDACTED>"'
+        elif match.group("sqval") is not None:
+            redacted = "'<REDACTED>'"
+        else:
+            redacted = "<REDACTED>"
+        keyquote = match.group("keyquote") or ""
+        return (f"{keyquote}{match.group('key')}{keyquote}"
+                f"{match.group('sep')}{redacted}")
 
+    value = BASIC_AUTH_FLAG_RE.sub(r"\1\2\3<REDACTED>\3", value)
     value = CRED_KEY_RE.sub(redact_credential, value)
     value = value.replace(str(HOME), "~")
     value = HOME_PATH_RE.sub("~", value)
@@ -1563,7 +1583,7 @@ def _is_excluded_bot_path(path):
     for index in range(len(segments) - 1):
         if segments[index] == ".orca" and segments[index + 1] == "bots":
             return True
-    return ".runtime" in segments or "specs" in segments
+    return ".runtime" in segments
 
 
 def _is_bot_home_relative(path):
@@ -1805,14 +1825,6 @@ def _is_orca_dispatch_tokens(tokens, index):
     return False
 
 
-def _is_orca_dispatch_segment(segment):
-    clean, _ = _split_segment_redirections(segment)
-    tokens = _shell_tokens(clean)
-    index = _leading_command_index(tokens)
-    if index is None:
-        return False
-    return _is_orca_dispatch_tokens(tokens, index)
-
 
 INFRA_PATTERNS = {
     "docker": DOCKER_INFRA_RE,
@@ -1936,7 +1948,8 @@ def _scan_bot_sessions(session_dirs=None, since=0.0, until=float("inf"), policy=
             "models_seen": [sanitize_snippet(model_id, max_len=None) for model_id in models_seen],
             "tool_calls_in_window": len(events),
         })
-        sync_seen = False
+        last_sync_ts = None
+        last_done_ts = None
         done_events = []
 
         def add(kind, severity, key, event, sample, extra=None, heuristic=False):
@@ -1987,6 +2000,8 @@ def _scan_bot_sessions(session_dirs=None, since=0.0, until=float("inf"), policy=
                 edit_targets.extend(event.get("paths") or [])
             if event["kind"] == "bash" and event.get("command"):
                 edit_targets.extend(_bash_edit_targets(event["command"], codes_dir=codes_dir))
+            if event["kind"] == "eval" and EVAL_MUTATION_RE.search(event.get("search_text") or ""):
+                edit_targets.extend(event.get("paths") or [])
             for target in dict.fromkeys(edit_targets):
                 if _is_hands_on_edit_target(target, codes_dir=codes_dir):
                     add("bot_hands_on_bypass", "P1",
@@ -2001,15 +2016,19 @@ def _scan_bot_sessions(session_dirs=None, since=0.0, until=float("inf"), policy=
                         command, extra={"sub": "infra"})
                 if BOT_ITEM_DONE_RE.search(command):
                     done_events.append(event)
+                    if last_done_ts is None or event["ts"] > last_done_ts:
+                        last_done_ts = event["ts"]
                 lowered = command.lower()
                 if "sync-board" in lowered or "sync_board" in lowered:
-                    sync_seen = True
+                    if last_sync_ts is None or event["ts"] > last_sync_ts:
+                        last_sync_ts = event["ts"]
             elif event["kind"] != "write":
                 hay = event.get("search_text") or ""
                 if "sync-board" in hay.lower() or "sync_board" in hay.lower():
-                    sync_seen = True
+                    if last_sync_ts is None or event["ts"] > last_sync_ts:
+                        last_sync_ts = event["ts"]
 
-        if done_events and not sync_seen:
+        if done_events and not (last_sync_ts is not None and last_sync_ts >= last_done_ts):
             for event in done_events:
                 add("bot_missing_delivery_sync", "P2",
                     ("bot_missing_delivery_sync", session_id, "delivery_sync"), event,
@@ -2141,8 +2160,10 @@ def main(argv=None):
     policy = load_policy(
         args.repos_policy, args.models_policy, legacy_models_cfg=models_cfg,
         visibility_cache_path=args.visibility_cache,
-        repos_policy_explicit=args.repos_policy is not None,
-        models_policy_explicit=args.models_policy is not None)
+        repos_policy_explicit=(args.repos_policy is not None
+                               or bool(os.environ.get("AGENT_FLEET_REPOS_POLICY"))),
+        models_policy_explicit=(args.models_policy is not None
+                                or bool(os.environ.get("AGENT_FLEET_MODELS_POLICY"))))
     allow_gh = not args.no_gh
     gh_memo = {}
     privacy_flags, privacy_unverified = flag_privacy_violation(
