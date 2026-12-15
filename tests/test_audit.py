@@ -1102,5 +1102,46 @@ class AuditCLIAlertTests(AuditFixture):
         self.assertIn("GREEN (0 P0, 0 P1)", out)
 
 
+class ExpanduserRegressionTests(unittest.TestCase):
+    def test_non_home_tilde_token_classifies_and_scans_without_crashing(self):
+        token = "~nonexistent_user_xyz/codes/foo"
+        policy = {
+            "public_models": {"cheap-1"},
+            "public_agents": set(),
+            "all_repo_models": set(),
+            "repos": {"name:foo": {"visibility": "private"}},
+            "visibility_cache": {},
+        }
+        self.assertEqual(audit.classify_repo([token], policy),
+                         ("confidential_private", "name:foo"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sessions = root / "sessions"
+            sessions.mkdir()
+            write_fixture(sessions / "bot.jsonl", json.dumps({
+                "type": "message",
+                "timestamp": "2026-01-01T00:00:01Z",
+                "message": {
+                    "role": "assistant",
+                    "model": "cheap-1",
+                    "content": [
+                        {"type": "toolCall", "name": "bash",
+                         "arguments": {"command": f"cat {token}/notes.txt"}},
+                    ],
+                },
+            }) + "\n")
+            findings, scanned = audit.scan_bot_sessions(
+                [str(sessions)], since=0, until=4e9, policy=policy,
+                codes_dir=root / "empty", allow_gh=False)
+
+        self.assertEqual(scanned, 1)
+        privacy = [item for item in findings if item["kind"] == "bot_privacy_violation"]
+        self.assertEqual(len(privacy), 1)
+        self.assertEqual(privacy[0]["severity"], "P0")
+        self.assertEqual(privacy[0]["session_id"], "bot")
+        self.assertIn("name:foo", privacy[0]["detail"])
+
+
 if __name__ == "__main__":
     unittest.main()

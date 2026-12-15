@@ -113,8 +113,7 @@ def dispatch_worktree_path(worktree_id, opts):
     return None
 
 
-def load_orca(db_path, since, until):
-    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+def _load_orca(db, since, until):
     db.row_factory = sqlite3.Row
     dispatches = []
     for row in db.execute("""
@@ -267,6 +266,14 @@ def load_orca(db_path, since, until):
         "from worker_terminal_resources where release_state != 'released'")
         if r["owner_dispatch_id"] in by_id]
     return dispatches, runs, msg_types, unreleased, messages
+
+
+def load_orca(db_path, since, until):
+    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        return _load_orca(db, since, until)
+    finally:
+        db.close()
 
 
 def scan(paths, since, wanted):
@@ -543,19 +550,27 @@ def flag_merge_before_review(dispatches, messages):
     return out
 
 
+def _expanduser(path):
+    path = path if isinstance(path, Path) else Path(path)
+    try:
+        return path.expanduser()
+    except (RuntimeError, OSError):
+        return path
+
+
 def default_agent_fleet_dir():
     raw = os.environ.get("AGENT_FLEET_DIR")
-    return Path(raw).expanduser() if raw else HOME / "codes" / "agent-fleet"
+    return _expanduser(raw) if raw else HOME / "codes" / "agent-fleet"
 
 
 def _default_repos_policy_path():
     raw = os.environ.get("AGENT_FLEET_REPOS_POLICY")
-    return Path(raw).expanduser() if raw else default_agent_fleet_dir() / "policy" / "repos.local.yaml"
+    return _expanduser(raw) if raw else default_agent_fleet_dir() / "policy" / "repos.local.yaml"
 
 
 def _default_models_policy_path():
     raw = os.environ.get("AGENT_FLEET_MODELS_POLICY")
-    return Path(raw).expanduser() if raw else default_agent_fleet_dir() / "policy" / "models.yaml"
+    return _expanduser(raw) if raw else default_agent_fleet_dir() / "policy" / "models.yaml"
 
 
 def _default_visibility_cache_path():
@@ -563,7 +578,7 @@ def _default_visibility_cache_path():
 
 
 def _read_policy_yaml(path, label, statuses):
-    p = Path(path).expanduser()
+    p = _expanduser(path)
     if not p.is_file():
         statuses[label] = "missing"
         return {}
@@ -634,7 +649,7 @@ def _merge_repo_entries(dst, entries):
 
 
 def _load_visibility_cache(path, statuses):
-    p = Path(path).expanduser()
+    p = _expanduser(path)
     if not p.is_file():
         statuses["visibility_cache"] = "missing"
         return {}
@@ -667,11 +682,11 @@ def _load_visibility_cache(path, statuses):
 def load_policy(repos_policy_path=None, models_policy_path=None, legacy_models_cfg=None,
                 visibility_cache_path=None):
     repos_path = (_default_repos_policy_path() if repos_policy_path is None
-                  else Path(repos_policy_path).expanduser())
+                  else _expanduser(repos_policy_path))
     models_path = (_default_models_policy_path() if models_policy_path is None
-                   else Path(models_policy_path).expanduser())
+                   else _expanduser(models_policy_path))
     cache_path = (_default_visibility_cache_path() if visibility_cache_path is None
-                  else Path(visibility_cache_path).expanduser())
+                  else _expanduser(visibility_cache_path))
     statuses = {}
     repos_data = _read_policy_yaml(repos_path, "repos_policy", statuses)
     models_data = _read_policy_yaml(models_path, "models_policy", statuses)
@@ -777,7 +792,7 @@ def _collect_repo_candidates(targets):
             return
         if any(ch.isspace() for ch in token):
             try:
-                exists = Path(token).expanduser().exists()
+                exists = _expanduser(token).exists()
             except OSError:
                 exists = False
             if not exists:
@@ -803,7 +818,7 @@ def _collect_repo_candidates(targets):
             return
         if SLUG_RE.match(token) and not token.startswith(("~", "/", ".", "..")):
             slugs.add(token.lower())
-        path = Path(token).expanduser()
+        path = _expanduser(token)
         resolved = _safe_resolve(path)
         paths.append(resolved)
         add_name(path.name)
@@ -833,7 +848,7 @@ def _match_registry(repos, raw_values, paths, names, slugs):
         key = str(key)
         if key.startswith("name:") or SLUG_RE.match(key):
             continue
-        key_path = _safe_resolve(Path(key).expanduser())
+        key_path = _safe_resolve(_expanduser(key))
         for path in paths:
             if path == key_path or key_path in path.parents:
                 return key, entry
@@ -920,7 +935,7 @@ def classify_repo(targets, policy, codes_dir=None, allow_gh=False, gh_memo=None)
     policy = policy if isinstance(policy, dict) else {}
     raw_values, paths, names, slugs = _collect_repo_candidates(targets)
     if codes_dir is not None:
-        codes_path = Path(codes_dir).expanduser()
+        codes_path = _expanduser(codes_dir)
         for name in names:
             if not name or name in (".", "..") or "/" in name or "\\" in name:
                 continue
@@ -1320,7 +1335,7 @@ def discover_bot_session_files(session_dirs=None, since=0.0):
     if session_dirs is not None:
         files = []
         for raw in session_dirs:
-            path = Path(raw).expanduser()
+            path = _expanduser(raw)
             if path.is_dir():
                 files.extend(path.rglob("*.jsonl"))
             elif path.is_file() and path.suffix == ".jsonl":
@@ -1379,7 +1394,7 @@ def _command_targets(command):
 
 def _path_segments(path):
     try:
-        parts = Path(path).expanduser().parts
+        parts = _expanduser(path).parts
     except (OSError, RuntimeError):
         return []
     return [part for part in parts if part not in ("/", "\\", "")]
@@ -1418,8 +1433,8 @@ def _is_product_repo_path(path, codes_dir=None):
             return True
     if codes_dir is not None:
         try:
-            base = _safe_resolve(Path(codes_dir).expanduser())
-            target = _safe_resolve(Path(path).expanduser())
+            base = _safe_resolve(_expanduser(codes_dir))
+            target = _safe_resolve(_expanduser(path))
         except (OSError, RuntimeError, ValueError):
             return False
         if base in target.parents:
