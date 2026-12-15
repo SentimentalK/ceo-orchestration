@@ -11,6 +11,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from collections import defaultdict
 from pathlib import Path
 from unittest import mock
 
@@ -378,6 +379,20 @@ class PrivacyViolationTests(unittest.TestCase):
         flags, _ = audit.flag_privacy_violation([self.item("ctx_1", repo="name:exempt")], self.CFG)
         self.assertEqual(flags, [])
 
+    def test_exemption_requires_valid_private_visibility(self):
+        cfg = {
+            "plans": self.CFG["plans"],
+            "repos": {
+                "name:noviz": {"allow_public_models": True},
+                "name:bad": {"visibility": "unknown", "allow_public_models": True},
+            },
+        }
+        for repo in ("name:noviz", "name:bad"):
+            flags, unverified = audit.flag_privacy_violation(
+                [self.item("ctx_1", repo=repo)], cfg)
+            self.assertEqual(len(flags), 1, repo)
+            self.assertEqual(unverified, 0)
+
     def test_public_repo_without_exemption_does_not_report(self):
         flags, _ = audit.flag_privacy_violation([self.item("ctx_1", repo="public/demo")], self.CFG)
         self.assertEqual(flags, [])
@@ -443,7 +458,7 @@ class PolicySSOTTests(unittest.TestCase):
             visibility_cache_path=cache_path,
         )
 
-    def test_load_policy_merges_yaml_legacy_and_visibility_cache(self):
+    def test_load_policy_uses_yaml_ssot_and_visibility_cache(self):
         policy = self.make_policy(
             "\n".join([
                 "repos:",
@@ -487,16 +502,168 @@ class PolicySSOTTests(unittest.TestCase):
                 },
             },
         )
-        self.assertEqual(policy["public_models"], {"cheap-yaml", "cheap-legacy"})
-        self.assertEqual(policy["all_repo_models"], {"all-yaml", "all-legacy"})
-        self.assertEqual(policy["public_agents"], {"cheap", "legacy"})
+        self.assertEqual(policy["public_models"], {"cheap-yaml"})
+        self.assertEqual(policy["all_repo_models"], {"all-yaml"})
+        self.assertEqual(policy["public_agents"], {"cheap"})
         self.assertEqual(policy["repos"]["acme/PrivateRepo"]["visibility"], "private")
-        self.assertTrue(policy["repos"]["acme/LegacyPrivate"]["allow_public_models"])
+        self.assertNotIn("acme/LegacyPrivate", policy["repos"])
         self.assertEqual(policy["visibility_cache"],
                          {"acme/cacheprivate": True, "acme/cachepublic": False})
         self.assertEqual(policy["policy_status"]["repos_policy"], "ok")
         self.assertEqual(policy["policy_status"]["models_policy"], "ok")
         self.assertEqual(policy["policy_status"]["visibility_cache"], "ok")
+
+    def test_legacy_plans_fallback_only_for_missing_default_models_policy(self):
+        fleet_missing = self.root / "fleet-missing"
+        fleet_yaml = self.root / "fleet-yaml"
+        legacy = {
+            "plans": {
+                "Legacy": {"agent": "legacy", "allowed_repos": "typo",
+                           "models": [{"id": "cheap-legacy"}]},
+                "LegacyAll": {"allowed_repos": "all", "models": ["all-legacy"]},
+            },
+            "repos": {
+                "name:legacy_exempt": {"visibility": "private", "allow_public_models": True},
+            },
+        }
+        with mock.patch.dict(os.environ, {"AGENT_FLEET_DIR": str(fleet_missing)}):
+            policy = audit.load_policy(legacy_models_cfg=legacy)
+        self.assertEqual(policy["public_models"], {"cheap-legacy"})
+        self.assertEqual(policy["all_repo_models"], {"all-legacy"})
+        self.assertEqual(policy["public_agents"], {"legacy"})
+        self.assertEqual(policy["repos"], {})
+        self.assertEqual(policy["policy_status"]["repos_policy"], "missing")
+        self.assertEqual(policy["policy_status"]["models_policy"], "missing")
+        self.assertEqual(policy["policy_explicit"],
+                         {"repos_policy": False, "models_policy": False})
+
+        write_fixture(fleet_yaml / "policy" / "repos.local.yaml", "repos: {}\n")
+        write_fixture(
+            fleet_yaml / "policy" / "models.yaml",
+            "\n".join([
+                "plans:",
+                "  Yaml:",
+                "    agent: yaml-agent",
+                "    allowed_repos: public_only",
+                "    models:",
+                "      - id: cheap-yaml",
+                "",
+            ]),
+        )
+        with mock.patch.dict(os.environ, {"AGENT_FLEET_DIR": str(fleet_yaml)}):
+            policy = audit.load_policy(legacy_models_cfg=legacy)
+        self.assertEqual(policy["public_models"], {"cheap-yaml"})
+        self.assertEqual(policy["public_agents"], {"yaml-agent"})
+        self.assertEqual(policy["repos"], {})
+        self.assertEqual(policy["policy_status"]["models_policy"], "ok")
+
+        missing_repos = self.root / "missing-repos.yaml"
+        missing_models = self.root / "missing-models.yaml"
+        policy = audit.load_policy(
+            repos_policy_path=missing_repos, models_policy_path=missing_models,
+            legacy_models_cfg=legacy, visibility_cache_path=self.root / "missing-cache.json")
+        self.assertEqual(policy["public_models"], set())
+        self.assertEqual(policy["all_repo_models"], set())
+        self.assertEqual(policy["repos"], {})
+        self.assertEqual(policy["policy_status"]["models_policy"], "missing")
+        self.assertEqual(policy["policy_explicit"],
+                         {"repos_policy": True, "models_policy": True})
+
+    def test_plan_parsing_fail_closed_and_yaml_unavailable(self):
+        repos = write_fixture(self.root / "repos.local.yaml", "repos: {}\n")
+        models = write_fixture(
+            self.root / "models.yaml",
+            "\n".join([
+                "plans:",
+                "  Missing:",
+                "    agent: agent-missing",
+                "    models:",
+                "      - id: model-missing",
+                "  Empty:",
+                "    agent: agent-empty",
+                "    allowed_repos: \"\"",
+                "    models:",
+                "      - id: model-empty",
+                "  Typo:",
+                "    agent: agent-typo",
+                "    allowed_repos: private",
+                "    models:",
+                "      - id: model-typo",
+                "  Public:",
+                "    agent: agent-public",
+                "    allowed_repos: public_only",
+                "    models:",
+                "      - id: model-public",
+                "  All:",
+                "    agent: agent-all",
+                "    allowed_repos: all",
+                "    models:",
+                "      - id: model-all",
+                "",
+            ]),
+        )
+        cache = self.root / "missing-cache.json"
+        policy = audit.load_policy(repos, models, visibility_cache_path=cache)
+        self.assertEqual(policy["public_models"],
+                         {"model-missing", "model-empty", "model-typo", "model-public"})
+        self.assertEqual(policy["all_repo_models"], {"model-all"})
+        self.assertEqual(policy["public_agents"],
+                         {"agent-missing", "agent-empty", "agent-typo", "agent-public"})
+        self.assertNotIn("agent-all", policy["public_agents"])
+
+        with mock.patch.object(audit, "yaml", None):
+            policy = audit.load_policy(repos, models, visibility_cache_path=cache)
+        self.assertEqual(policy["public_models"], set())
+        self.assertEqual(policy["all_repo_models"], set())
+        self.assertEqual(policy["repos"], {})
+        self.assertEqual(policy["policy_status"]["repos_policy"], "pyyaml_unavailable")
+        self.assertEqual(policy["policy_status"]["models_policy"], "pyyaml_unavailable")
+        errors = audit._policy_load_error_flags(policy)
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(all(flag["severity"] == "P1" for flag in errors))
+
+    def test_allow_public_models_requires_valid_private_visibility(self):
+        policy = {
+            "public_models": {"cheap-1"},
+            "public_agents": set(),
+            "all_repo_models": set(),
+            "repos": {
+                "name:valid": {"visibility": "private", "allow_public_models": True},
+                "name:noviz": {"allow_public_models": True},
+                "name:bad": {"visibility": "internal", "allow_public_models": True},
+                "name:public": {"visibility": "public", "allow_public_models": True},
+            },
+            "visibility_cache": {},
+        }
+        self.assertEqual(audit.classify_repo(["name:valid"], policy),
+                         ("exempt_private", "name:valid"))
+        self.assertEqual(audit.classify_repo(["name:public"], policy),
+                         ("public", "name:public"))
+        for key in ("name:noviz", "name:bad"):
+            self.assertEqual(audit.classify_repo([key], policy),
+                             ("confidential_private", key))
+
+    def test_relative_file_path_does_not_call_gh(self):
+        policy = {
+            "public_models": set(),
+            "all_repo_models": set(),
+            "public_agents": set(),
+            "repos": {},
+            "visibility_cache": {},
+        }
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            raise AssertionError(cmd)
+
+        with mock.patch.object(audit.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(
+                audit.classify_repo(["src/app.py"], policy, codes_dir=self.root / "empty",
+                                    allow_gh=True),
+                ("unknown", None),
+            )
+        self.assertEqual(calls, [])
 
     def test_missing_or_corrupt_repos_policy_fails_closed(self):
         models_yaml = "\n".join([
@@ -626,6 +793,8 @@ class PolicySSOTTests(unittest.TestCase):
                 ("confidential_private", "acme/privatenotes"),
             )
             self.assertNotIn("gh", [call.args[0][0] for call in run.call_args_list])
+            self.assertTrue(any(call.kwargs.get("timeout") == 5
+                                for call in run.call_args_list if call.args[0][0] == "git"))
 
         public_policy = {
             "public_models": {"cheap-1"},
@@ -882,6 +1051,257 @@ class BotAuditTests(unittest.TestCase):
         self.assertNotIn("omp-sync", [item["session_id"] for item in missing])
         self.assertNotIn("agy-sync", [item["session_id"] for item in missing])
 
+    def test_bot_privacy_omp_provider_model_file_path_and_eval(self):
+        eval_path = self.root / "work" / "LifeOS"
+        rows = [
+            {
+                "type": "message",
+                "timestamp": "2026-01-01T00:00:01Z",
+                "message": {
+                    "role": "assistant",
+                    "provider": "opencode-go",
+                    "model": "cheap-1",
+                    "content": [
+                        {"type": "toolCall", "name": "read",
+                         "arguments": {"filePath": str(self.private_file)}},
+                    ],
+                },
+            },
+            {
+                "type": "message",
+                "timestamp": "2026-01-01T00:00:02Z",
+                "message": {
+                    "role": "assistant",
+                    "provider": "providerx",
+                    "model": "all-1",
+                    "content": [
+                        {"type": "toolCall", "name": "read",
+                         "arguments": {"filePath": str(self.private_file)}},
+                    ],
+                },
+            },
+            {
+                "type": "message",
+                "timestamp": "2026-01-01T00:00:03Z",
+                "message": {
+                    "role": "assistant",
+                    "provider": "providerx",
+                    "model": "cheap-1",
+                    "content": [
+                        {"type": "toolCall", "name": "eval",
+                         "arguments": {
+                             "code": f'repo: "{eval_path}"; readRepo()',
+                             "input": f'const p = "{self.root / "work2" / "LifeOS"}";',
+                         }},
+                    ],
+                },
+            },
+            {
+                "type": "message",
+                "timestamp": "2026-01-01T00:00:04Z",
+                "message": {
+                    "role": "assistant",
+                    "provider": "providerx",
+                    "model": "all-1",
+                    "content": [
+                        {"type": "toolCall", "name": "write",
+                         "arguments": {"filePath": str(self.product_file), "content": "x"}},
+                    ],
+                },
+            },
+        ]
+        write_fixture(self.sessions / "omp-gaps.jsonl",
+                      "\n".join(json.dumps(row) for row in rows) + "\n")
+        findings, _ = self.scan()
+        privacy = [item for item in findings
+                   if item["kind"] == "bot_privacy_violation"
+                   and item["session_id"] == "omp-gaps"]
+        self.assertEqual(len(privacy), 2)
+        by_detail = {item["detail"]: item for item in privacy}
+        private_flag = next(item for detail, item in by_detail.items()
+                            if "name:PrivateNotes" in detail)
+        lifeos_flag = next(item for detail, item in by_detail.items()
+                           if "name:LifeOS" in detail)
+        self.assertEqual(private_flag["count"], 1)
+        self.assertIn("opencode-go/cheap-1", private_flag["detail"])
+        self.assertEqual(lifeos_flag["count"], 1)
+        hands = [item for item in findings
+                 if item["kind"] == "bot_hands_on_bypass"
+                 and item["session_id"] == "omp-gaps"]
+        self.assertEqual(len(hands), 1)
+        self.assertEqual(hands[0]["severity"], "P1")
+        self.assertIn(str(self.product_file), hands[0]["detail"])
+
+    def test_bot_bash_inplace_edits_and_command_position_false_positives(self):
+        product_file3 = self.root / "codes" / "Product" / "README.md"
+        self.omp_file("omp-bash-edit.jsonl", [
+            ("2026-01-01T00:00:01Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": f"sed -i 's/old/new/' {self.product_file}"}}]),
+            ("2026-01-01T00:00:02Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": f"echo hi > {self.product_file2}"}}]),
+            ("2026-01-01T00:00:03Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": f"echo more >> {product_file3}"}}]),
+            ("2026-01-01T00:00:04Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": f"echo allowed > {self.root / '.orca' / 'bots' / 'bot' / 'MEMORY.md'}"}}]),
+            ("2026-01-01T00:00:05Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": f"echo allowed > {self.root / 'codes' / 'Product' / '.runtime' / 'state'}"}}]),
+        ])
+        self.omp_file("omp-safe-commands.jsonl", [
+            ("2026-01-01T00:00:06Z", "all-1", [
+                {"type": "toolCall", "name": "bash", "arguments": {"command": 'echo "docker build"'}}]),
+            ("2026-01-01T00:00:07Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": 'grep "kubectl apply" README.md'}}]),
+            ("2026-01-01T00:00:08Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": 'orca --json orchestration worker-start --spec "kubectl apply"'}}]),
+            ("2026-01-01T00:00:09Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": 'orca --environment local orchestration worker-start --spec "docker build"'}}]),
+        ])
+        self.omp_file("omp-wrapped-infra.jsonl", [
+            ("2026-01-01T00:00:10Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": "FOO=bar sudo timeout 5 kubectl apply -f deploy.yaml"}}]),
+        ])
+        findings, _ = self.scan()
+        hands = [item for item in findings if item["kind"] == "bot_hands_on_bypass"]
+        by_session = defaultdict(list)
+        for item in hands:
+            by_session[item["session_id"]].append(item)
+        self.assertEqual(len(by_session["omp-bash-edit"]), 3)
+        self.assertTrue(all(item["severity"] == "P1" for item in by_session["omp-bash-edit"]))
+        self.assertTrue(any(str(self.product_file) in item["detail"]
+                            for item in by_session["omp-bash-edit"]))
+        self.assertTrue(any(str(self.product_file2) in item["detail"]
+                            for item in by_session["omp-bash-edit"]))
+        self.assertTrue(any(str(product_file3) in item["detail"]
+                            for item in by_session["omp-bash-edit"]))
+        self.assertNotIn("omp-safe-commands", by_session)
+        self.assertIn("omp-wrapped-infra", by_session)
+        self.assertEqual(by_session["omp-wrapped-infra"][0]["count"], 1)
+        self.assertIn("kubectl", by_session["omp-wrapped-infra"][0]["snippet"])
+
+    def test_bot_event_timestamp_window_filtering(self):
+        since = audit.db_epoch("2026-01-01 12:00:00")
+        until = audit.db_epoch("2026-01-01 13:00:00")
+        self.omp_file("omp-window.jsonl", [
+            ("2026-01-01T11:59:59Z", "cheap-1", [
+                {"type": "toolCall", "name": "read",
+                 "arguments": {"path": str(self.private_file)}}]),
+            ("2026-01-01T12:00:00Z", "cheap-1", [
+                {"type": "toolCall", "name": "read",
+                 "arguments": {"path": str(self.private_file)}}]),
+            ("2026-01-01T12:30:00Z", "all-1", [
+                {"type": "toolCall", "name": "write",
+                 "arguments": {"path": str(self.product_file), "content": "x"}}]),
+            ("2026-01-01T13:00:00Z", "cheap-1", [
+                {"type": "toolCall", "name": "read",
+                 "arguments": {"path": str(self.private_file)}}]),
+            ("2026-01-01T13:00:01Z", "cheap-1", [
+                {"type": "toolCall", "name": "read",
+                 "arguments": {"path": str(self.private_file)}}]),
+        ])
+        self.agy_file("agy-window.jsonl", [
+            ("2026-01-01T11:00:00Z", "cheap-1", [
+                {"name": "read_file", "args": {"Path": json.dumps(str(self.private_file))}}]),
+            ("2026-01-01T12:10:00Z", "cheap-1", [
+                {"name": "read_file", "args": {"Path": json.dumps(str(self.private_file))}}]),
+        ])
+        findings, sessions = audit._scan_bot_sessions(
+            [str(self.sessions)], since=since, until=until, policy=self.policy,
+            codes_dir=self.empty, allow_gh=False)
+        privacy = [item for item in findings if item["kind"] == "bot_privacy_violation"]
+        by_session = {item["session_id"]: item for item in privacy}
+        self.assertEqual(by_session["omp-window"]["count"], 1)
+        self.assertEqual(by_session["agy-window"]["count"], 1)
+        hands = [item for item in findings if item["kind"] == "bot_hands_on_bypass"]
+        self.assertEqual(len(hands), 1)
+        self.assertEqual(hands[0]["session_id"], "omp-window")
+        summaries = {item["session_id"]: item for item in sessions}
+        self.assertEqual(summaries["omp-window"]["format"], "omp")
+        self.assertEqual(summaries["omp-window"]["tool_calls_in_window"], 2)
+        self.assertEqual(summaries["omp-window"]["violations_count"], 2)
+        self.assertEqual(summaries["agy-window"]["format"], "antigravity")
+        self.assertEqual(summaries["agy-window"]["tool_calls_in_window"], 1)
+        self.assertEqual(summaries["agy-window"]["violations_count"], 1)
+
+    def test_default_discovery_filters_bot_sessions_and_dispatched_workers(self):
+        omp = self.root / "omp"
+        agy = self.root / "agy"
+        omp_message = json.dumps({
+            "type": "message",
+            "timestamp": "2026-01-01T00:00:01Z",
+            "message": {"role": "assistant", "model": "all-1", "content": []},
+        }) + "\n"
+        write_fixture(omp / "BotHome" / "home.jsonl", omp_message)
+        write_fixture(omp / "chief-of-staff" / "staff.jsonl", omp_message)
+        write_fixture(omp / "worker" / "worker.jsonl", omp_message)
+        bot_transcript = (agy / "bot-1" / "brain" / "conv" / ".system_generated"
+                          / "logs" / "transcript.jsonl")
+        write_fixture(bot_transcript, "\n".join([
+            json.dumps({"type": "meta", "content": "bot item .orca/bots/chief-of-staff/SOUL.md"}),
+            json.dumps({"type": "PLANNER_RESPONSE", "created_at": "2026-01-01T00:00:02Z",
+                        "model": "all-1",
+                        "tool_calls": [{"name": "run_command", "args": {"command": "echo hi"}}]}),
+        ]) + "\n")
+        dispatched_transcript = (agy / "dispatched" / "brain" / "conv" / ".system_generated"
+                                 / "logs" / "transcript.jsonl")
+        write_fixture(dispatched_transcript, "\n".join([
+            json.dumps({"type": "meta",
+                        "content": "You are a dispatched worker .orca/bots/chief-of-staff/SOUL.md"}),
+            json.dumps({"type": "PLANNER_RESPONSE", "created_at": "2026-01-01T00:00:03Z",
+                        "model": "all-1",
+                        "tool_calls": [{"name": "run_command", "args": {"command": "echo hi"}}]}),
+        ]) + "\n")
+        plain_transcript = (agy / "plain" / "brain" / "conv" / ".system_generated"
+                            / "logs" / "transcript.jsonl")
+        write_fixture(plain_transcript, "\n".join([
+            json.dumps({"type": "meta", "content": "ordinary worker"}),
+            json.dumps({"type": "PLANNER_RESPONSE", "created_at": "2026-01-01T00:00:04Z",
+                        "model": "all-1",
+                        "tool_calls": [{"name": "run_command", "args": {"command": "echo hi"}}]}),
+        ]) + "\n")
+        with mock.patch.object(audit, "OMP_DIR", omp), mock.patch.object(audit, "AGY_DIR", agy):
+            files = audit.discover_bot_session_files(None, since=0)
+            findings, sessions = audit._scan_bot_sessions(
+                None, since=0, until=4e9, policy=self.policy,
+                codes_dir=self.empty, allow_gh=False)
+        self.assertEqual(set(files), {
+            omp / "BotHome" / "home.jsonl",
+            omp / "chief-of-staff" / "staff.jsonl",
+            bot_transcript,
+        })
+        self.assertEqual(findings, [])
+        by_session = {item["session_id"]: item for item in sessions}
+        self.assertEqual(set(by_session), {"home", "staff", "bot-1"})
+        self.assertEqual(by_session["home"]["format"], "omp")
+        self.assertEqual(by_session["staff"]["format"], "omp")
+        self.assertEqual(by_session["bot-1"]["format"], "antigravity")
+        self.assertEqual(by_session["bot-1"]["tool_calls_in_window"], 1)
+        self.assertNotIn("dispatched", by_session)
+        self.assertNotIn("plain", by_session)
+
+    def test_bot_relative_file_command_does_not_call_gh(self):
+        self.omp_file("omp-gh.jsonl", [
+            ("2026-01-01T00:00:01Z", "cheap-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": "python src/app.py"}}]),
+        ])
+        with mock.patch.object(audit.subprocess, "run",
+                                side_effect=AssertionError("unexpected subprocess")) as run:
+            findings, scanned = audit.scan_bot_sessions(
+                [str(self.sessions)], since=0, until=4e9, policy=self.policy,
+                codes_dir=self.empty, allow_gh=True)
+        self.assertEqual(run.call_count, 0)
+        self.assertEqual(scanned, 1)
+        self.assertEqual(findings, [])
+
     def test_sanitize_snippet_redacts_credentials_and_home(self):
         fake_home = self.root / "home"
         text = ("TOKEN=abc123 PASSWORD=\"p a s s\" Authorization: Bearer jwt123 "
@@ -922,32 +1342,44 @@ class AuditCLIAlertTests(AuditFixture):
         self.empty.mkdir()
         self.policies = self.root / "policies"
         self.policies.mkdir()
+        write_fixture(self.policies / "repos.local.yaml", "repos: {}\n")
+        write_fixture(self.policies / "models.yaml", "plans: {}\n")
 
-    def run_main(self, args):
+    def run_main(self, args, home=None):
         out = io.StringIO()
         with mock.patch.object(audit, "REPO", self.empty), \
                 mock.patch.object(audit, "CLAUDE_DIR", self.empty), \
                 mock.patch.object(audit, "OMP_DIR", self.empty), \
                 mock.patch.object(audit, "CURSOR_DIR", self.empty), \
                 mock.patch.object(audit, "AGY_DIR", self.empty), \
-                mock.patch.object(audit, "HOME", self.empty), \
+                mock.patch.object(audit, "HOME", self.empty if home is None else home), \
                 contextlib.redirect_stdout(out):
             code = audit.main(args)
         return code, out.getvalue()
 
-    def base_args(self, *extra):
-        return [
+    def policy_args(self, *extra, repos_path=None, models_path=None, codes_dir=None,
+                    bot_sessions_dir=None, no_gh=True):
+        repos_path = repos_path or (self.policies / "repos.local.yaml")
+        models_path = models_path or (self.policies / "models.yaml")
+        codes_dir = codes_dir or self.empty
+        args = [
             "--db", str(self.db_path),
             "--since", "1970-01-01T00:00:00Z",
             "--until", "2030-01-01T00:00:00Z",
-            "--repos-policy", str(self.policies / "repos.local.yaml"),
-            "--models-policy", str(self.policies / "models.yaml"),
+            "--repos-policy", str(repos_path),
+            "--models-policy", str(models_path),
             "--visibility-cache", str(self.policies / "cache.json"),
-            "--codes-dir", str(self.empty),
-            "--bot-sessions-dir", str(self.empty),
-            "--no-gh",
-            *extra,
+            "--codes-dir", str(codes_dir),
         ]
+        if bot_sessions_dir is not None:
+            args.extend(["--bot-sessions-dir", str(bot_sessions_dir)])
+        if no_gh:
+            args.append("--no-gh")
+        args.extend(extra)
+        return args
+
+    def base_args(self, *extra):
+        return self.policy_args(*extra, bot_sessions_dir=self.empty)
 
     def seed_failed(self):
         db = self.connect()
@@ -1083,8 +1515,217 @@ class AuditCLIAlertTests(AuditFixture):
         self.assertGreaterEqual(payload["summary"]["flags_by_severity"]["P0"], 1)
         self.assertGreaterEqual(payload["summary"]["red_flags"], 1)
         self.assertTrue(payload["bot_sessions"])
-        self.assertEqual(payload["bot_sessions"][0]["kind"], "bot_privacy_violation")
+        session_summary = payload["bot_sessions"][0]
+        self.assertEqual(session_summary["session_id"], "session")
+        self.assertEqual(session_summary["format"], "omp")
+        self.assertIn("session.jsonl", session_summary["path"])
+        self.assertEqual(session_summary["models_seen"], ["cheap-1"])
+        self.assertEqual(session_summary["tool_calls_in_window"], 1)
+        self.assertEqual(session_summary["violations_count"], 1)
+        self.assertNotIn("kind", session_summary)
+        self.assertEqual(payload["summary"]["policy_status"],
+                         {"repos_policy": "ok", "models_policy": "ok"})
         self.assertTrue(any(flag["kind"] == "bot_privacy_violation" for flag in payload["flags"]))
+
+    def test_missing_explicit_policies_emit_p1_and_exit_2(self):
+        db = self.connect()
+        db.commit()
+        db.close()
+        cases = [
+            ("repos_policy", {"repos_path": self.policies / "missing-repos.yaml"}),
+            ("models_policy", {"models_path": self.policies / "missing-models.yaml"}),
+        ]
+        for policy_name, kwargs in cases:
+            args = self.policy_args(**kwargs)
+            code, out = self.run_main(args)
+            self.assertEqual(code, 0, policy_name)
+            payload = json.loads(out)
+            self.assertEqual(payload["summary"]["policy_status"][policy_name], "missing")
+            errors = [flag for flag in payload["flags"] if flag["kind"] == "policy_load_error"]
+            self.assertEqual(len(errors), 1, policy_name)
+            self.assertEqual(errors[0]["severity"], "P1")
+            self.assertEqual(errors[0]["policy"], policy_name)
+            code, out = self.run_main(args + ["--fail-on-red"])
+            self.assertEqual(code, 2, policy_name)
+            code, out = self.run_main(args + ["--alert-only"])
+            self.assertEqual(code, 2, policy_name)
+            self.assertIn("policy_load_error", out)
+
+    def test_corrupt_yaml_policies_emit_p1_and_exit_2(self):
+        db = self.connect()
+        db.commit()
+        db.close()
+        corrupt_repos = write_fixture(self.policies / "corrupt-repos.yaml", "repos: [broken\n")
+        corrupt_models = write_fixture(self.policies / "corrupt-models.yaml", "plans: [broken\n")
+        self.assertIsNotNone(audit.yaml)
+        cases = [
+            ("repos_policy", {"repos_path": corrupt_repos}),
+            ("models_policy", {"models_path": corrupt_models}),
+        ]
+        for policy_name, kwargs in cases:
+            args = self.policy_args(**kwargs)
+            code, out = self.run_main(args)
+            payload = json.loads(out)
+            self.assertEqual(payload["summary"]["policy_status"][policy_name], "parse_error")
+            errors = [flag for flag in payload["flags"] if flag["kind"] == "policy_load_error"]
+            self.assertTrue(errors)
+            self.assertTrue(all(flag["severity"] == "P1" for flag in errors))
+            self.assertTrue(any(flag["policy"] == policy_name for flag in errors))
+            code, out = self.run_main(args + ["--fail-on-red"])
+            self.assertEqual(code, 2, policy_name)
+            code, out = self.run_main(args + ["--alert-only"])
+            self.assertEqual(code, 2, policy_name)
+            self.assertIn("policy_load_error", out)
+
+    def test_absent_yaml_module_emits_p1_and_exit_2(self):
+        db = self.connect()
+        db.commit()
+        db.close()
+        with mock.patch.object(audit, "yaml", None):
+            code, out = self.run_main(self.policy_args("--fail-on-red"))
+            self.assertEqual(code, 2)
+            payload = json.loads(out)
+            self.assertEqual(payload["summary"]["policy_status"],
+                             {"repos_policy": "pyyaml_unavailable",
+                              "models_policy": "pyyaml_unavailable"})
+            errors = [flag for flag in payload["flags"] if flag["kind"] == "policy_load_error"]
+            self.assertEqual(len(errors), 2)
+            self.assertTrue(all(flag["severity"] == "P1" for flag in errors))
+            code, out = self.run_main(self.policy_args("--alert-only"))
+            self.assertEqual(code, 2)
+            self.assertIn("policy_load_error", out)
+
+    def test_sanitized_json_and_markdown_payloads(self):
+        fake_home = self.root / "home" / "secretuser"
+        private_file = fake_home / "codes" / "PrivateNotes" / "notes.txt"
+        product_file = fake_home / "codes" / "Product" / "src" / "app.py"
+        bots = fake_home / ".orca" / "bots" / "bot-sessions"
+        secret_value = "supersecretvalue"
+        secret_token = "ghp_abcdefghijklmnop"
+        jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig"
+        command = (f"TOKEN={secret_value} GH_TOKEN={secret_token} "
+                   f"Authorization: Bearer {jwt} cat {private_file} && "
+                   f"echo https://user:pass@example.com > {product_file}")
+        write_fixture(bots / "session.jsonl", json.dumps({
+            "type": "message",
+            "timestamp": "2026-01-01T00:00:01Z",
+            "message": {
+                "role": "assistant",
+                "model": "cheap-1",
+                "content": [
+                    {"type": "toolCall", "name": "bash",
+                     "arguments": {"command": command}},
+                ],
+            },
+        }) + "\n")
+        write_fixture(
+            self.policies / "repos.local.yaml",
+            "\n".join(["repos:", f'  "{private_file.parent}":',
+                       "    visibility: private", ""]),
+        )
+        write_fixture(
+            self.policies / "models.yaml",
+            "\n".join([
+                "plans:",
+                "  Cheap:",
+                "    agent: cheap",
+                "    allowed_repos: public_only",
+                "    models:",
+                "      - id: cheap-1",
+                "",
+            ]),
+        )
+        db = self.connect()
+        db.commit()
+        db.close()
+        args = self.policy_args(bot_sessions_dir=bots)
+        code, out = self.run_main(args, home=fake_home)
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        code, alert = self.run_main(args + ["--alert-only"], home=fake_home)
+        self.assertEqual(code, 2)
+        code, summary = self.run_main(args + ["--summary-markdown"], home=fake_home)
+        self.assertEqual(code, 0)
+        for text in (out, alert, summary):
+            self.assertNotIn(str(fake_home), text)
+            self.assertNotIn("secretuser", text)
+            for secret in (secret_value, secret_token, jwt, "user:pass"):
+                self.assertNotIn(secret, text)
+        bot_flags = [flag for flag in payload["flags"] if flag["kind"].startswith("bot_")]
+        self.assertTrue(any(flag["kind"] == "bot_privacy_violation"
+                            and flag["severity"] == "P0" for flag in bot_flags))
+        self.assertTrue(any(flag["kind"] == "bot_hands_on_bypass"
+                            and flag["severity"] == "P1" for flag in bot_flags))
+        self.assertTrue(all("<REDACTED>" in flag["snippet"] or "~" in flag["detail"]
+                            for flag in bot_flags))
+        self.assertEqual(len(payload["bot_sessions"]), 1)
+        session_summary = payload["bot_sessions"][0]
+        self.assertEqual(session_summary["session_id"], "session")
+        self.assertEqual(session_summary["format"], "omp")
+        self.assertTrue(session_summary["path"].startswith("~"))
+        self.assertEqual(session_summary["models_seen"], ["cheap-1"])
+        self.assertEqual(session_summary["tool_calls_in_window"], 1)
+        self.assertGreaterEqual(session_summary["violations_count"], 2)
+        self.assertIn("Audit alert", alert)
+        self.assertIn("Audit summary", summary)
+
+    def test_shared_gh_memo_across_dispatch_and_bot_phases(self):
+        codes_dir = self.root / "codes"
+        (codes_dir / "SharedRepo" / ".git").mkdir(parents=True)
+        bots = self.root / "bots"
+        write_fixture(bots / "shared.jsonl", json.dumps({
+            "type": "message",
+            "timestamp": "2026-01-01T00:00:01Z",
+            "message": {
+                "role": "assistant",
+                "model": "cheap-1",
+                "content": [
+                    {"type": "toolCall", "name": "bash",
+                     "arguments": {"command": f"cat {codes_dir / 'SharedRepo' / 'file.txt'}"}},
+                ],
+            },
+        }) + "\n")
+        write_fixture(self.policies / "repos.local.yaml", "repos: {}\n")
+        write_fixture(
+            self.policies / "models.yaml",
+            "\n".join([
+                "plans:",
+                "  Cheap:",
+                "    agent: cheap",
+                "    allowed_repos: public_only",
+                "    models:",
+                "      - id: cheap-1",
+                "",
+            ]),
+        )
+        db = self.connect()
+        self.add_task(db, "t1")
+        start_options = json.dumps({
+            "worktree": "current",
+            "repo": "acme/SharedRepo",
+            "launch": {
+                "requested": {"model": "cheap-1", "agent": "cheap"},
+                "effective": {"model": "cheap-1", "agent": "cheap"},
+            },
+        })
+        self.add_dispatch(db, "ctx_shared", task_id="t1", worktree_id=None,
+                          start_options=start_options)
+        db.commit()
+        db.close()
+        calls = []
+
+        def fake_gh(slug):
+            calls.append(slug)
+            return ("public", slug)
+
+        with mock.patch.object(audit, "_git_origin_slug", return_value="acme/SharedRepo"), \
+                mock.patch.object(audit, "_gh_repo_classification", side_effect=fake_gh):
+            code, out = self.run_main(self.policy_args(
+                "--fail-on-red", codes_dir=codes_dir, bot_sessions_dir=bots, no_gh=False))
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, ["acme/sharedrepo"])
+        payload = json.loads(out)
+        self.assertEqual(payload["summary"]["red_flags"], 0)
 
     def test_cli_relative_since(self):
         db = self.connect()

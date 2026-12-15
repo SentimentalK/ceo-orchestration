@@ -47,6 +47,7 @@ FLAG_SEVERITY = {
     "privacy_violation": "P0",
     "bot_privacy_violation": "P0",
     "bot_hands_on_bypass": "P1",
+    "policy_load_error": "P1",
     "depth>=3": "P1",
     "merge_before_review": "P1",
     "bot_missing_delivery_sync": "P2",
@@ -407,7 +408,7 @@ def attach_transcripts(dispatches, since):
 
 
 def summarize(dispatches, conductors, msg_types, unreleased, privacy_unverified=0,
-              flags_out=(), bot_sessions_scanned=0):
+              flags_out=(), bot_sessions_scanned=0, policy_status=None):
     def add(acc, tokens):
         for k, v in (tokens or {}).items():
             if v is not None:
@@ -438,6 +439,7 @@ def summarize(dispatches, conductors, msg_types, unreleased, privacy_unverified=
         severity = severity_of_flag(flag)
         if severity in by_severity:
             by_severity[severity] += 1
+    policy_status = policy_status if isinstance(policy_status, dict) else {}
     return {
         "dispatches": len(dispatches),
         "by_role": Counter(d["role"] for d in dispatches),
@@ -473,6 +475,10 @@ def summarize(dispatches, conductors, msg_types, unreleased, privacy_unverified=
         "flags_by_severity": by_severity,
         "red_flags": by_severity["P0"] + by_severity["P1"],
         "bot_sessions_scanned": bot_sessions_scanned,
+        "policy_status": {
+            "repos_policy": policy_status.get("repos_policy"),
+            "models_policy": policy_status.get("models_policy"),
+        },
     }
 
 
@@ -582,23 +588,19 @@ def _read_policy_yaml(path, label, statuses):
     if not p.is_file():
         statuses[label] = "missing"
         return {}
+    if yaml is None:
+        statuses[label] = "pyyaml_unavailable"
+        return {}
     try:
         text = p.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         statuses[label] = "unreadable"
         return {}
-    if yaml is not None:
-        try:
-            data = yaml.safe_load(text)
-        except Exception:
-            statuses[label] = "parse_error"
-            return {}
-    else:
-        try:
-            data = json.loads(text)
-        except ValueError:
-            statuses[label] = "parse_error"
-            return {}
+    try:
+        data = yaml.safe_load(text)
+    except (OSError, yaml.YAMLError):
+        statuses[label] = "parse_error"
+        return {}
     if data is None:
         statuses[label] = "empty"
         return {}
@@ -616,9 +618,8 @@ def _extract_plans(cfg, public_models, public_agents, all_repo_models):
         if not isinstance(plan, dict):
             continue
         allowed = str(plan.get("allowed_repos") or "").strip().lower()
-        if allowed not in ("public_only", "all"):
-            continue
-        if allowed == "public_only":
+        is_all = allowed == "all"
+        if not is_all:
             agent = plan.get("agent")
             if isinstance(agent, str) and agent.strip():
                 public_agents.add(agent.strip())
@@ -629,10 +630,10 @@ def _extract_plans(cfg, public_models, public_agents, all_repo_models):
             model_id = model.get("id") if isinstance(model, dict) else model
             if not isinstance(model_id, str) or not model_id:
                 continue
-            if allowed == "public_only":
-                public_models.add(model_id)
-            else:
+            if is_all:
                 all_repo_models.add(model_id)
+            else:
+                public_models.add(model_id)
 
 
 def _merge_repo_entries(dst, entries):
@@ -680,7 +681,12 @@ def _load_visibility_cache(path, statuses):
 
 
 def load_policy(repos_policy_path=None, models_policy_path=None, legacy_models_cfg=None,
-                visibility_cache_path=None):
+                visibility_cache_path=None, repos_policy_explicit=None,
+                models_policy_explicit=None):
+    explicit_repos = ((repos_policy_path is not None) if repos_policy_explicit is None
+                      else bool(repos_policy_explicit))
+    explicit_models = ((models_policy_path is not None) if models_policy_explicit is None
+                       else bool(models_policy_explicit))
     repos_path = (_default_repos_policy_path() if repos_policy_path is None
                   else _expanduser(repos_policy_path))
     models_path = (_default_models_policy_path() if models_policy_path is None
@@ -694,11 +700,12 @@ def load_policy(repos_policy_path=None, models_policy_path=None, legacy_models_c
 
     public_models, public_agents, all_repo_models = set(), set(), set()
     repos = {}
-    if isinstance(legacy_models_cfg, dict):
-        _extract_plans(legacy_models_cfg, public_models, public_agents, all_repo_models)
-        _merge_repo_entries(repos, legacy_models_cfg.get("repos"))
-    _extract_plans(models_data, public_models, public_agents, all_repo_models)
     _merge_repo_entries(repos, repos_data.get("repos"))
+    if statuses.get("models_policy") == "ok":
+        _extract_plans(models_data, public_models, public_agents, all_repo_models)
+    elif (statuses.get("models_policy") == "missing" and not explicit_models
+          and isinstance(legacy_models_cfg, dict)):
+        _extract_plans(legacy_models_cfg, public_models, public_agents, all_repo_models)
     return {
         "public_models": public_models,
         "public_agents": public_agents,
@@ -706,6 +713,7 @@ def load_policy(repos_policy_path=None, models_policy_path=None, legacy_models_c
         "repos": repos,
         "visibility_cache": visibility_cache,
         "policy_status": statuses,
+        "policy_explicit": {"repos_policy": explicit_repos, "models_policy": explicit_models},
     }
 
 
@@ -723,18 +731,59 @@ def _policy_from_legacy(cfg):
         "visibility_cache": {},
         "policy_status": {"repos_policy": "legacy_cfg", "models_policy": "legacy_cfg",
                           "visibility_cache": "not_read"},
+        "policy_explicit": {"repos_policy": False, "models_policy": False},
     }
+
+
+def _policy_load_error_flags(policy):
+    if not isinstance(policy, dict):
+        return []
+    statuses = policy.get("policy_status") or {}
+    explicit = policy.get("policy_explicit") or {}
+    out = []
+    for label in ("repos_policy", "models_policy"):
+        status = statuses.get(label)
+        if status in (None, "ok", "legacy_cfg", "not_read"):
+            continue
+        if status == "missing" and not explicit.get(label):
+            continue
+        detail = f"{label} {status}"
+        if status == "missing" and explicit.get(label):
+            detail = f"{label} missing (explicit path)"
+        out.append({
+            "kind": "policy_load_error",
+            "severity": "P1",
+            "policy": label,
+            "detail": sanitize_snippet(detail, max_len=None),
+        })
+    return out
+
+
+def _model_matches(model, allowed):
+    allowed = allowed or ()
+    if not allowed:
+        return False
+    model_str = str(model)
+    variants = {model_str, model_str.strip()}
+    if "/" in model_str:
+        variants.add(model_str.rsplit("/", 1)[1])
+    for entry in allowed:
+        entry_str = str(entry)
+        if entry_str in variants:
+            return True
+        if "/" in entry_str and entry_str.rsplit("/", 1)[1] in variants:
+            return True
+    return False
 
 
 def is_public_only_model(model, agent, policy):
     policy = policy if isinstance(policy, dict) else {}
     if model is not None:
-        model_str = str(model)
-        if model_str in (policy.get("all_repo_models") or set()):
+        if _model_matches(model, policy.get("all_repo_models")):
             return False
-        if model_str in (policy.get("public_models") or set()):
+        if _model_matches(model, policy.get("public_models")):
             return True
-        lowered = model_str.lower()
+        lowered = str(model).lower()
         return lowered.startswith("opencode-go/") or "deepseek" in lowered
     return agent is not None and str(agent) in (policy.get("public_agents") or set())
 
@@ -769,7 +818,7 @@ def _git_origin_slug(repo_dir):
     slug = None
     try:
         out = subprocess.run(["git", "-C", str(repo_dir), "remote", "get-url", "origin"],
-                             capture_output=True, text=True)
+                             capture_output=True, text=True, timeout=GH_TIMEOUT_S)
         if out.returncode == 0:
             slug = _github_slug_from_text(out.stdout.strip())
     except (OSError, subprocess.SubprocessError):
@@ -778,9 +827,24 @@ def _git_origin_slug(repo_dir):
     return slug
 
 
+def _repo_slug_or_none(token):
+    if not isinstance(token, str):
+        return None
+    token = token.strip()
+    if not token or token.startswith(("name:", "~", "/", ".", "..")):
+        return None
+    if not SLUG_RE.match(token):
+        return None
+    owner, repo = token.split("/", 1)
+    if not owner or not repo or repo.startswith(".") or "." in repo:
+        return None
+    return token.lower()
+
+
 def _collect_repo_candidates(targets):
     raw_targets = [targets] if isinstance(targets, str) else list(targets or ())
     raw_values, paths, names, slugs = set(), [], [], set()
+    token_slugs, url_slugs = set(), set()
 
     def add_name(value):
         if value and value not in names:
@@ -811,13 +875,17 @@ def _collect_repo_candidates(targets):
             return
         slug = _github_slug_from_text(token)
         if slug:
-            slugs.add(slug.lower())
+            lower = slug.lower()
+            slugs.add(lower)
+            url_slugs.add(lower)
         path_like = token.startswith(("~", "/", ".", "..")) or "/" in token or "\\" in token
         if not path_like:
             add_name(token)
             return
-        if SLUG_RE.match(token) and not token.startswith(("~", "/", ".", "..")):
-            slugs.add(token.lower())
+        token_slug = _repo_slug_or_none(token)
+        if token_slug:
+            slugs.add(token_slug)
+            token_slugs.add(token_slug)
         path = _expanduser(token)
         resolved = _safe_resolve(path)
         paths.append(resolved)
@@ -831,7 +899,7 @@ def _collect_repo_candidates(targets):
     for raw in raw_targets:
         if isinstance(raw, str):
             process(raw)
-    return raw_values, paths, names, slugs
+    return raw_values, paths, names, slugs, token_slugs, url_slugs
 
 
 def _match_registry(repos, raw_values, paths, names, slugs):
@@ -931,9 +999,26 @@ def _gh_repo_classification(slug):
     return None
 
 
-def classify_repo(targets, policy, codes_dir=None, allow_gh=False, gh_memo=None):
+def classify_repo(targets, policy, codes_dir=None, allow_gh=False, gh_memo=None,
+                  explicit_repos=None):
     policy = policy if isinstance(policy, dict) else {}
-    raw_values, paths, names, slugs = _collect_repo_candidates(targets)
+    raw_values, paths, names, slugs, token_slugs, url_slugs = _collect_repo_candidates(targets)
+    trusted_gh_slugs = set(url_slugs)
+    if explicit_repos is None:
+        trusted_gh_slugs |= token_slugs
+    else:
+        for repo in explicit_repos:
+            if not isinstance(repo, str):
+                continue
+            url_slug = _github_slug_from_text(repo)
+            if url_slug:
+                lower = url_slug.lower()
+                slugs.add(lower)
+                trusted_gh_slugs.add(lower)
+            slug = _repo_slug_or_none(repo)
+            if slug:
+                slugs.add(slug)
+                trusted_gh_slugs.add(slug)
     if codes_dir is not None:
         codes_path = _expanduser(codes_dir)
         for name in names:
@@ -944,7 +1029,9 @@ def classify_repo(targets, policy, codes_dir=None, allow_gh=False, gh_memo=None)
                 continue
             slug = _git_origin_slug(repo_dir)
             if slug:
-                slugs.add(slug.lower())
+                lower = slug.lower()
+                slugs.add(lower)
+                trusted_gh_slugs.add(lower)
 
     matched = _match_registry(policy.get("repos"), raw_values, paths, names, slugs)
     if matched is not None:
@@ -953,7 +1040,7 @@ def classify_repo(targets, policy, codes_dir=None, allow_gh=False, gh_memo=None)
             visibility = str(entry.get("visibility") or "").strip().lower()
             if visibility == "public":
                 return "public", key
-            if entry.get("allow_public_models") is True:
+            if visibility == "private" and entry.get("allow_public_models") is True:
                 return "exempt_private", key
         return "confidential_private", key
 
@@ -962,9 +1049,9 @@ def classify_repo(targets, policy, codes_dir=None, allow_gh=False, gh_memo=None)
         slug, is_private = matched_cache
         return ("confidential_private" if is_private else "public"), slug
 
-    if allow_gh and slugs:
+    if allow_gh and trusted_gh_slugs:
         memo = gh_memo if isinstance(gh_memo, dict) else {}
-        for slug in sorted(slugs):
+        for slug in sorted(trusted_gh_slugs):
             if slug in memo:
                 result = memo[slug]
             else:
@@ -990,7 +1077,8 @@ def privacy_targets(d):
     return targets
 
 
-def flag_privacy_violation(dispatches, cfg, policy=None, codes_dir=None, allow_gh=False):
+def flag_privacy_violation(dispatches, cfg, policy=None, codes_dir=None, allow_gh=False,
+                           gh_memo=None):
     if policy is None:
         if cfg is None:
             return [], 0
@@ -998,7 +1086,7 @@ def flag_privacy_violation(dispatches, cfg, policy=None, codes_dir=None, allow_g
     elif not isinstance(policy, dict):
         policy = _policy_from_legacy(cfg)
     out, unverified = [], 0
-    gh_memo = {}
+    memo = gh_memo if isinstance(gh_memo, dict) else {}
     for d in dispatches:
         model = d.get("model_effective") or d.get("model_requested")
         agent = d.get("agent")
@@ -1006,18 +1094,22 @@ def flag_privacy_violation(dispatches, cfg, policy=None, codes_dir=None, allow_g
         if not is_public_only_model(model, agent, policy):
             continue
         targets = privacy_targets(d)
+        repo_opt = (d.get("start_options") or {}).get("repo")
+        explicit_repos = {repo_opt} if isinstance(repo_opt, str) and repo_opt else set()
         result, key = classify_repo(targets, policy, codes_dir=codes_dir, allow_gh=allow_gh,
-                                    gh_memo=gh_memo)
+                                    gh_memo=memo, explicit_repos=explicit_repos)
         if result == "unknown":
             unverified += 1
             continue
         if result == "confidential_private":
+            detail = sanitize_snippet(f"{launch} on {key}", max_len=None)
             out.append({"kind": "privacy_violation", "severity": "P0",
-                        "dispatch_id": d["dispatch_id"], "detail": f"{launch} on {key}"})
+                        "dispatch_id": d["dispatch_id"], "detail": detail})
     return out, unverified
 
 
-def flags(dispatches, unreleased, messages=(), privacy_flags=(), bot_flags=()):
+def flags(dispatches, unreleased, messages=(), privacy_flags=(), bot_flags=(),
+          policy_flags=()):
     out = []
     for d in dispatches:
         if d["role"] == "violation":
@@ -1041,13 +1133,18 @@ def flags(dispatches, unreleased, messages=(), privacy_flags=(), bot_flags=()):
     out += flag_merge_before_review(dispatches, messages)
     out += list(privacy_flags)
     out += list(bot_flags)
+    out += list(policy_flags)
     for flag in out:
-        if isinstance(flag, dict) and flag.get("severity") not in ("P0", "P1", "P2"):
-            flag["severity"] = FLAG_SEVERITY.get(flag.get("kind"), "P2")
+        if isinstance(flag, dict):
+            if flag.get("severity") not in ("P0", "P1", "P2"):
+                flag["severity"] = FLAG_SEVERITY.get(flag.get("kind"), "P2")
+            if "detail" in flag:
+                flag["detail"] = sanitize_snippet(flag.get("detail"), max_len=None)
     return out
 
 
 URL_CRED_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s:@]+):([^@\s/]+)@")
+HOME_PATH_RE = re.compile(r"(?:/home/|/Users/)[^/\s\"'`]+")
 GH_TOKEN_RE = re.compile(r"\bgh[pousr]_[A-Za-z0-9]+\b")
 SK_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_-]+")
 JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
@@ -1068,8 +1165,23 @@ AGY_WRITE_TOOLS = {"edit_file", "write_file", "write_to_file", "replace_file_con
 AGY_BASH_TOOLS = {"run_command"}
 PATH_ARG_KEYS = ("path", "file_path", "file", "Path", "TargetFile", "SearchPath",
                  "DirectoryPath", "SearchDirectory", "AbsolutePath", "filepath",
-                 "filename", "directory", "dir_path")
+                 "filename", "directory", "dir_path", "filePath", "targetFile",
+                 "searchPath", "directoryPath", "searchDirectory")
 COMMAND_ARG_KEYS = ("command", "CommandLine", "commandLine", "command_line", "cmd", "Command")
+EVAL_REPO_ASSIGN_RE = re.compile(
+    r"""\brepo\s*[:=]\s*(?:"([^"]*)"|'([^']*)'|`([^`]*)`|([^\s,;)}\]]+))""")
+EVAL_QUOTED_RE = re.compile(
+    r'"((?:\\.|[^"\\])*)"|\'((?:\\.|[^\'\\])*)\'|`((?:\\.|[^`\\])*)`')
+EVAL_PATH_TOKEN_RE = re.compile(r"""(~[^\s"'`,;)}\]]+|/[^\s"'`,;)}\]]+)""")
+ORCA_VALUE_FLAGS = {
+    "--environment", "--on", "--on-client", "--from", "--to", "--run", "--for", "--chat",
+    "--item", "--file", "--subject", "--body", "--body-file", "--type", "--priority",
+    "--thread-id", "--payload", "--task-id", "--dispatch-id", "--outcome",
+    "--files-modified", "--report-path", "--phase", "--delivery", "--pairing-code",
+    "--worktree", "--agent", "--spec",
+}
+SHELL_WRAPPERS = {"env", "sudo", "command", "exec", "nohup", "timeout", "time"}
+ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 PATCH_OPEN_RE = re.compile(r"(?m)^\s*@@:open\s+(.+?)\s*$")
 PATCH_FILE_RE = re.compile(r"(?m)^\s*\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+?)\s*$")
 DOCKER_INFRA_RE = re.compile(
@@ -1103,6 +1215,7 @@ def sanitize_snippet(text, max_len=160):
 
     value = CRED_KEY_RE.sub(redact_credential, value)
     value = value.replace(str(HOME), "~")
+    value = HOME_PATH_RE.sub("~", value)
     value = " ".join(value.split())
     if max_len is None:
         return value
@@ -1191,6 +1304,35 @@ def _arg_paths(args):
     return paths
 
 
+def _eval_paths(args):
+    texts = []
+    for key in ("code", "input"):
+        value = args.get(key)
+        if isinstance(value, str) and value:
+            texts.append(value)
+    paths = []
+
+    def add(value):
+        value = value.strip() if isinstance(value, str) else ""
+        if value and value not in paths:
+            paths.append(value)
+
+    for text in texts:
+        for match in EVAL_REPO_ASSIGN_RE.finditer(text):
+            raw = next((group for group in match.groups() if group), "")
+            if raw:
+                add(raw)
+        for match in EVAL_QUOTED_RE.finditer(text):
+            raw = next((group for group in match.groups() if group is not None), "")
+            if raw and ("/" in raw or raw.startswith("~")):
+                add(raw)
+        for match in EVAL_PATH_TOKEN_RE.finditer(text):
+            raw = match.group(1)
+            if raw.startswith(("~", "/")) and ("/" in raw or raw.startswith("~")):
+                add(raw)
+    return paths
+
+
 def _patch_paths(value):
     if not isinstance(value, str):
         return []
@@ -1232,6 +1374,9 @@ def _omp_tool_event(tool_name, raw_args, session_id, ts, model, agent):
             patch_value = args.get("input") or args.get("patch")
             paths.extend(_patch_paths(patch_value))
         return _event(session_id, ts, model, agent, tool_name, "write", args, paths=paths)
+    if lowered == "eval":
+        return _event(session_id, ts, model, agent, tool_name, "eval", args,
+                      paths=_eval_paths(args))
     return _event(session_id, ts, model, agent, tool_name, "other", args, paths=_arg_paths(args))
 
 
@@ -1245,6 +1390,9 @@ def _agy_tool_event(tool_name, raw_args, session_id, ts, model, agent):
         return _event(session_id, ts, model, agent, tool_name, "read", args, paths=_arg_paths(args))
     if lowered in AGY_WRITE_TOOLS:
         return _event(session_id, ts, model, agent, tool_name, "write", args, paths=_arg_paths(args))
+    if lowered == "eval":
+        return _event(session_id, ts, model, agent, tool_name, "eval", args,
+                      paths=_eval_paths(args))
     return _event(session_id, ts, model, agent, tool_name, "other", args, paths=_arg_paths(args))
 
 
@@ -1261,10 +1409,12 @@ def _session_id_for_path(path):
 
 def _read_session_events(path, session_id, since, until):
     events = []
+    models_seen = []
+    fmt = "antigravity" if path.name == "transcript.jsonl" or "brain" in path.parts else "omp"
     try:
         lines = path.read_text(errors="ignore").splitlines()
     except OSError:
-        return events
+        return events, fmt, models_seen
     for line in lines:
         try:
             row = json.loads(line)
@@ -1273,6 +1423,10 @@ def _read_session_events(path, session_id, since, until):
         if not isinstance(row, dict):
             continue
         message = row.get("message")
+        if isinstance(message, dict) or row.get("type") == "message":
+            fmt = "omp"
+        elif row.get("type") == "PLANNER_RESPONSE":
+            fmt = "antigravity"
         if isinstance(message, dict) and message.get("role") == "assistant":
             ts = _parse_event_epoch(row.get("timestamp") or message.get("timestamp"))
             if ts is None or not (since <= ts < until):
@@ -1280,6 +1434,8 @@ def _read_session_events(path, session_id, since, until):
             provider = message.get("provider") or row.get("provider")
             raw_model = message.get("model") or row.get("model")
             model = f"{provider}/{raw_model}" if provider and raw_model else raw_model
+            if model is not None and str(model) not in models_seen:
+                models_seen.append(str(model))
             agent = row.get("agent") or "omp"
             content = message.get("content")
             if not isinstance(content, list):
@@ -1299,6 +1455,8 @@ def _read_session_events(path, session_id, since, until):
             if ts is None or not (since <= ts < until):
                 continue
             model = row.get("model")
+            if model is not None and str(model) not in models_seen:
+                models_seen.append(str(model))
             agent = row.get("agent") or "antigravity"
             calls = row.get("tool_calls")
             if not isinstance(calls, list):
@@ -1311,7 +1469,7 @@ def _read_session_events(path, session_id, since, until):
                 if event is not None:
                     events.append(event)
     events.sort(key=lambda event: event["ts"])
-    return events
+    return events, fmt, models_seen
 
 
 def _is_bot_agy_file(path):
@@ -1451,6 +1609,23 @@ def _is_hands_on_edit_target(path, codes_dir=None):
     return _is_product_repo_path(path, codes_dir=codes_dir)
 
 
+def _shell_tokens(segment):
+    try:
+        return shlex.split(segment)
+    except ValueError:
+        return segment.split()
+
+
+def _unquote_word(raw):
+    try:
+        parts = shlex.split(raw)
+        if len(parts) == 1:
+            return parts[0]
+    except ValueError:
+        pass
+    return raw.strip("\"'`")
+
+
 def _command_segments(command):
     segments, buf, quote = [], [], None
     index = 0
@@ -1480,7 +1655,15 @@ def _command_segments(command):
             buf = []
             index += 1
             continue
-        if char in "&|" and index + 1 < len(command) and command[index + 1] == char:
+        if char == "|":
+            segments.append("".join(buf))
+            buf = []
+            if index + 1 < len(command) and command[index + 1] in ("|", "&"):
+                index += 2
+            else:
+                index += 1
+            continue
+        if char == "&" and index + 1 < len(command) and command[index + 1] == "&":
             segments.append("".join(buf))
             buf = []
             index += 2
@@ -1491,53 +1674,268 @@ def _command_segments(command):
     return [segment.strip() for segment in segments if segment.strip()]
 
 
-def _is_orca_dispatch_segment(segment):
-    try:
-        tokens = shlex.split(segment)
-    except ValueError:
-        tokens = segment.split()
+def _split_segment_redirections(segment):
+    cleaned, targets = [], []
+    index = 0
+    quote = None
+    while index < len(segment):
+        char = segment[index]
+        if quote:
+            cleaned.append(char)
+            if char == "\\" and quote == '"' and index + 1 < len(segment):
+                cleaned.append(segment[index + 1])
+                index += 2
+                continue
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in "'\"`":
+            quote = char
+            cleaned.append(char)
+            index += 1
+            continue
+        if char == "\\" and index + 1 < len(segment):
+            cleaned.append(segment[index:index + 2])
+            index += 2
+            continue
+        if char == ">":
+            cursor = index + 1
+            if cursor < len(segment) and segment[cursor] in ">|":
+                cursor += 1
+            if cursor < len(segment) and segment[cursor] == "&":
+                index = cursor + 1
+                while index < len(segment) and not segment[index].isspace():
+                    index += 1
+                continue
+            while cursor < len(segment) and segment[cursor].isspace():
+                cursor += 1
+            word, word_quote = [], None
+            while cursor < len(segment):
+                current = segment[cursor]
+                if word_quote:
+                    word.append(current)
+                    if current == "\\" and word_quote == '"' and cursor + 1 < len(segment):
+                        word.append(segment[cursor + 1])
+                        cursor += 2
+                        continue
+                    if current == word_quote:
+                        word_quote = None
+                    cursor += 1
+                    continue
+                if current in "'\"`":
+                    word_quote = current
+                    word.append(current)
+                    cursor += 1
+                    continue
+                if current == "\\" and cursor + 1 < len(segment):
+                    word.append(current)
+                    word.append(segment[cursor + 1])
+                    cursor += 2
+                    continue
+                if current.isspace():
+                    break
+                word.append(current)
+                cursor += 1
+            raw = "".join(word)
+            if raw:
+                targets.append(_unquote_word(raw))
+            cleaned.append(" ")
+            index = cursor
+            continue
+        cleaned.append(char)
+        index += 1
+    return "".join(cleaned), targets
+
+
+def _leading_command_index(tokens):
     index = 0
     while index < len(tokens):
         token = tokens[index]
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", token):
+        if ASSIGNMENT_RE.match(token):
             index += 1
             continue
-        if token in ("env", "sudo", "command", "exec"):
-            index += 1
-            while index < len(tokens) and tokens[index].startswith("-"):
+        base = Path(token).name.lower()
+        if base in SHELL_WRAPPERS:
+            if base in ("env", "sudo", "command", "exec", "nohup"):
                 index += 1
-            continue
+                while index < len(tokens) and tokens[index].startswith("-"):
+                    option = tokens[index]
+                    index += 1
+                    if base == "env" and option in ("-u", "--unset") and index < len(tokens):
+                        index += 1
+                    elif (base == "sudo" and option in ("-u", "-g", "-h", "-p", "-r", "-t", "-C", "-U")
+                          and index < len(tokens)):
+                        index += 1
+                continue
+            if base == "timeout":
+                index += 1
+                while index < len(tokens) and tokens[index].startswith("-"):
+                    option = tokens[index]
+                    index += 1
+                    if option in ("-s", "--signal", "-k", "--kill-after") and index < len(tokens):
+                        index += 1
+                if index < len(tokens):
+                    index += 1
+                continue
+            if base == "time":
+                index += 1
+                while index < len(tokens) and tokens[index].startswith("-"):
+                    index += 1
+                continue
         break
-    if index + 1 >= len(tokens):
+    return index if index < len(tokens) else None
+
+
+def _is_orca_dispatch_tokens(tokens, index):
+    if Path(tokens[index]).name.lower() not in ("orca", "orca-ide"):
         return False
-    command = Path(tokens[index]).name.lower()
-    return command in ("orca", "orca-ide") and tokens[index + 1].lower() == "orchestration"
+    cursor = index + 1
+    while cursor < len(tokens):
+        token = tokens[cursor]
+        if token.startswith("-"):
+            if "=" in token:
+                cursor += 1
+            elif token in ORCA_VALUE_FLAGS:
+                cursor += 2
+            else:
+                cursor += 1
+            continue
+        return token.lower() == "orchestration"
+    return False
+
+
+def _is_orca_dispatch_segment(segment):
+    clean, _ = _split_segment_redirections(segment)
+    tokens = _shell_tokens(clean)
+    index = _leading_command_index(tokens)
+    if index is None:
+        return False
+    return _is_orca_dispatch_tokens(tokens, index)
+
+
+INFRA_PATTERNS = {
+    "docker": DOCKER_INFRA_RE,
+    "kubectl": KUBECTL_INFRA_RE,
+    "helm": HELM_INFRA_RE,
+    "ssh": SSH_INFRA_RE,
+    "rclone": RCLONE_INFRA_RE,
+}
 
 
 def _infra_command_match(command):
     if not isinstance(command, str):
         return False
     for segment in _command_segments(command):
-        if _is_orca_dispatch_segment(segment):
+        clean, _ = _split_segment_redirections(segment)
+        tokens = _shell_tokens(clean)
+        index = _leading_command_index(tokens)
+        if index is None:
             continue
-        if any(pattern.search(segment) for pattern in INFRA_RES):
+        if _is_orca_dispatch_tokens(tokens, index):
+            continue
+        command_name = Path(tokens[index]).name.lower()
+        pattern = INFRA_PATTERNS.get(command_name)
+        if pattern is None:
+            continue
+        if pattern.search(" ".join(tokens[index:])):
             return True
     return False
+
+
+def _sed_inplace_targets(args):
+    in_place = False
+    expressions = False
+    positional = []
+    skip_next = False
+    for token in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if token.startswith("--"):
+            name = token.split("=", 1)[0]
+            if name == "--in-place":
+                in_place = True
+            elif name in ("--expression", "--file"):
+                expressions = True
+                if "=" not in token:
+                    skip_next = True
+            elif name == "--line-length" and "=" not in token:
+                skip_next = True
+            continue
+        if token.startswith("-") and token != "-":
+            if "i" in token[1:]:
+                in_place = True
+            if token in ("-e", "-f"):
+                expressions = True
+                skip_next = True
+            elif token.startswith(("-e", "-f")):
+                expressions = True
+            elif token == "-l":
+                skip_next = True
+            continue
+        positional.append(token)
+    if not in_place:
+        return []
+    if positional and positional[0] == "":
+        positional = positional[1:]
+    if not expressions and positional:
+        positional = positional[1:]
+    return positional
+
+
+def _bash_edit_targets(command, codes_dir=None):
+    if not isinstance(command, str):
+        return []
+    found = []
+
+    def add(path):
+        if path and path not in found and _is_hands_on_edit_target(path, codes_dir=codes_dir):
+            found.append(path)
+
+    for segment in _command_segments(command):
+        clean, redirections = _split_segment_redirections(segment)
+        for target in redirections:
+            add(target)
+        tokens = _shell_tokens(clean)
+        index = _leading_command_index(tokens)
+        if index is None:
+            continue
+        command_name = Path(tokens[index]).name.lower()
+        args = tokens[index + 1:]
+        if command_name == "tee":
+            for token in args:
+                if token.startswith("-") and token != "-":
+                    continue
+                add(token)
+        elif command_name == "sed":
+            for token in _sed_inplace_targets(args):
+                add(token)
+    return found
 
 
 def _group_key_for_privacy(session_id, repo_key):
     return ("bot_privacy_violation", session_id, repo_key)
 
 
-def scan_bot_sessions(session_dirs=None, since=0.0, until=float("inf"), policy=None,
-                      codes_dir=None, allow_gh=False, gh_memo=None):
+def _scan_bot_sessions(session_dirs=None, since=0.0, until=float("inf"), policy=None,
+                       codes_dir=None, allow_gh=False, gh_memo=None):
     policy = policy if isinstance(policy, dict) else {}
     files = discover_bot_session_files(session_dirs, since=since)
     memo = gh_memo if isinstance(gh_memo, dict) else {}
     groups = {}
+    session_records = []
     for path in files:
         session_id = _session_id_for_path(path)
-        events = _read_session_events(path, session_id, since, until)
+        events, fmt, models_seen = _read_session_events(path, session_id, since, until)
+        session_records.append({
+            "_raw_session_id": session_id,
+            "session_id": sanitize_snippet(session_id, max_len=None),
+            "format": fmt,
+            "path": sanitize_snippet(str(path), max_len=None),
+            "models_seen": [sanitize_snippet(model_id, max_len=None) for model_id in models_seen],
+            "tool_calls_in_window": len(events),
+        })
         sync_seen = False
         done_events = []
 
@@ -1575,7 +1973,8 @@ def scan_bot_sessions(session_dirs=None, since=0.0, until=float("inf"), policy=N
                     targets = event.get("paths") or []
                 if targets:
                     result, repo_key = classify_repo(
-                        targets, policy, codes_dir=codes_dir, allow_gh=allow_gh, gh_memo=memo)
+                        targets, policy, codes_dir=codes_dir, allow_gh=allow_gh, gh_memo=memo,
+                        explicit_repos=())
                     if result == "confidential_private":
                         sample = (event.get("command") if event["kind"] == "bash"
                                   else " ".join(event.get("paths") or []))
@@ -1583,12 +1982,16 @@ def scan_bot_sessions(session_dirs=None, since=0.0, until=float("inf"), policy=N
                             _group_key_for_privacy(session_id, repo_key), event,
                             sample or repo_key, extra={"repo": repo_key})
 
+            edit_targets = []
             if event["kind"] == "write":
-                for target in event.get("paths") or []:
-                    if _is_hands_on_edit_target(target, codes_dir=codes_dir):
-                        add("bot_hands_on_bypass", "P1",
-                            ("bot_hands_on_bypass", session_id, f"edit:{target}"), event,
-                            target, extra={"sub": "edit", "target": target})
+                edit_targets.extend(event.get("paths") or [])
+            if event["kind"] == "bash" and event.get("command"):
+                edit_targets.extend(_bash_edit_targets(event["command"], codes_dir=codes_dir))
+            for target in dict.fromkeys(edit_targets):
+                if _is_hands_on_edit_target(target, codes_dir=codes_dir):
+                    add("bot_hands_on_bypass", "P1",
+                        ("bot_hands_on_bypass", session_id, f"edit:{target}"), event,
+                        target, extra={"sub": "edit", "target": target})
 
             if event["kind"] == "bash" and event.get("command"):
                 command = event["command"]
@@ -1631,13 +2034,13 @@ def scan_bot_sessions(session_dirs=None, since=0.0, until=float("inf"), policy=N
         item = {
             "kind": kind,
             "severity": group["severity"],
-            "session_id": group["session_id"],
+            "session_id": sanitize_snippet(group["session_id"], max_len=None),
             "timestamp": iso(group["ts"]),
-            "model": group["model"],
+            "model": sanitize_snippet(group["model"], max_len=None),
             "count": count,
             "snippet": sample,
             "samples": list(group["samples"]),
-            "detail": detail,
+            "detail": sanitize_snippet(detail, max_len=None),
         }
         if group["heuristic"]:
             item["heuristic"] = True
@@ -1645,7 +2048,26 @@ def scan_bot_sessions(session_dirs=None, since=0.0, until=float("inf"), policy=N
     rank = {"P0": 0, "P1": 1, "P2": 2}
     out.sort(key=lambda item: (rank.get(item["severity"], 9), item["timestamp"] or "",
                                item["session_id"], item["kind"], item["detail"]))
-    return out, len(files)
+    violation_counts = Counter(group["session_id"] for group in groups.values())
+    sessions = []
+    for record in session_records:
+        sessions.append({
+            "session_id": record["session_id"],
+            "format": record["format"],
+            "path": record["path"],
+            "models_seen": record["models_seen"],
+            "tool_calls_in_window": record["tool_calls_in_window"],
+            "violations_count": violation_counts.get(record["_raw_session_id"], 0),
+        })
+    return out, sessions
+
+
+def scan_bot_sessions(session_dirs=None, since=0.0, until=float("inf"), policy=None,
+                      codes_dir=None, allow_gh=False, gh_memo=None):
+    out, sessions = _scan_bot_sessions(
+        session_dirs, since=since, until=until, policy=policy, codes_dir=codes_dir,
+        allow_gh=allow_gh, gh_memo=gh_memo)
+    return out, len(sessions)
 
 
 def _red_flags(flags_out):
@@ -1669,8 +2091,10 @@ def render_summary_markdown(summary, flags_out, window):
         lines.append("")
         for flag in reds:
             ref = flag.get("dispatch_id") or flag.get("session_id") or "-"
+            ref = sanitize_snippet(ref, max_len=None)
+            detail = sanitize_snippet(flag.get("detail", ""), max_len=None)
             lines.append(f"- **{severity_of_flag(flag)} {flag.get('kind')}** ({ref}): "
-                         f"{flag.get('detail', '')}")
+                         f"{detail}")
     return "\n".join(lines)
 
 
@@ -1685,8 +2109,10 @@ def render_alert_markdown(summary, flags_out, window):
     ]
     for flag in reds:
         ref = flag.get("dispatch_id") or flag.get("session_id") or "-"
+        ref = sanitize_snippet(ref, max_len=None)
+        detail = sanitize_snippet(flag.get("detail", ""), max_len=None)
         lines.append(f"- **{severity_of_flag(flag)} {flag.get('kind')}** ({ref}): "
-                     f"{flag.get('detail', '')}")
+                     f"{detail}")
     return "\n".join(lines)
 
 
@@ -1695,9 +2121,9 @@ def main(argv=None):
     ap.add_argument("--since", required=True, help="commit in this repo, or ISO time")
     ap.add_argument("--until", help="commit in this repo, or ISO time (default: now)")
     ap.add_argument("--db", default=str(ORCA_DB))
-    ap.add_argument("--repos-policy", default=str(_default_repos_policy_path()))
-    ap.add_argument("--models-policy", default=str(_default_models_policy_path()))
-    ap.add_argument("--visibility-cache", default=str(_default_visibility_cache_path()))
+    ap.add_argument("--repos-policy", default=None)
+    ap.add_argument("--models-policy", default=None)
+    ap.add_argument("--visibility-cache", default=None)
     ap.add_argument("--codes-dir", default=str(HOME / "codes"))
     ap.add_argument("--no-gh", action="store_true")
     ap.add_argument("--bot-sessions-dir", action="append")
@@ -1712,23 +2138,30 @@ def main(argv=None):
     dispatches, runs, msg_types, unreleased, messages = load_orca(args.db, since, until)
     conductors = attach_transcripts(dispatches, since)
     models_cfg = json.loads((REPO / "models.json").read_text()) if (REPO / "models.json").is_file() else None
-    policy = load_policy(args.repos_policy, args.models_policy,
-                         legacy_models_cfg=models_cfg,
-                         visibility_cache_path=args.visibility_cache)
+    policy = load_policy(
+        args.repos_policy, args.models_policy, legacy_models_cfg=models_cfg,
+        visibility_cache_path=args.visibility_cache,
+        repos_policy_explicit=args.repos_policy is not None,
+        models_policy_explicit=args.models_policy is not None)
     allow_gh = not args.no_gh
+    gh_memo = {}
     privacy_flags, privacy_unverified = flag_privacy_violation(
-        dispatches, models_cfg, policy=policy, codes_dir=args.codes_dir, allow_gh=allow_gh)
-    bot_flags, bot_scanned = scan_bot_sessions(
+        dispatches, models_cfg, policy=policy, codes_dir=args.codes_dir, allow_gh=allow_gh,
+        gh_memo=gh_memo)
+    bot_flags, bot_sessions = _scan_bot_sessions(
         args.bot_sessions_dir, since=since, until=until, policy=policy,
-        codes_dir=args.codes_dir, allow_gh=allow_gh)
-    flags_out = flags(dispatches, unreleased, messages, privacy_flags, bot_flags=bot_flags)
+        codes_dir=args.codes_dir, allow_gh=allow_gh, gh_memo=gh_memo)
+    policy_flags = _policy_load_error_flags(policy)
+    flags_out = flags(dispatches, unreleased, messages, privacy_flags, bot_flags=bot_flags,
+                      policy_flags=policy_flags)
     for d in dispatches:
         for key in ("assignee_handle", "task_spec", "start_options", "origin_ref", "task_parent_id"):
             d.pop(key, None)
     window = {"since": args.since, "until": args.until or "now",
               "since_utc": iso(since), "until_utc": iso(until)}
     summary = summarize(dispatches, conductors, msg_types, unreleased, privacy_unverified,
-                        flags_out=flags_out, bot_sessions_scanned=bot_scanned)
+                        flags_out=flags_out, bot_sessions_scanned=len(bot_sessions),
+                        policy_status=policy.get("policy_status"))
     red_flags = summary["red_flags"]
     if args.alert_only:
         if red_flags == 0:
@@ -1745,7 +2178,7 @@ def main(argv=None):
         "runs": runs,
         "conductor_sessions": conductors,
         "dispatches": dispatches,
-        "bot_sessions": bot_flags,
+        "bot_sessions": bot_sessions,
     }, ensure_ascii=False, indent=1, default=str))
     return 2 if args.fail_on_red and red_flags > 0 else 0
 
