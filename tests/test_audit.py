@@ -831,6 +831,66 @@ class PolicySSOTTests(unittest.TestCase):
         }
         self.assertTrue(audit.is_public_only_model("gpt-x", None, bare_policy))
 
+    def test_classify_repo_multiple_targets_returns_highest_risk(self):
+        repos = write_fixture(
+            self.root / "multi-repos.local.yaml",
+            "\n".join([
+                "repos:",
+                "  \"name:PublicRepo\":",
+                "    visibility: public",
+                "  \"name:PrivateRepo\":",
+                "    visibility: private",
+                "",
+            ]),
+        )
+        models = write_fixture(self.root / "multi-models.yaml", "plans: {}\n")
+        policy = audit.load_policy(repos, models,
+                                   visibility_cache_path=self.root / "multi-cache.json")
+        public_path = str(self.root / "codes" / "PublicRepo" / "a.txt")
+        private_path = str(self.root / "codes" / "PrivateRepo" / "b.txt")
+        unknown_path = str(self.root / "codes" / "UnknownRepo" / "c.txt")
+        self.assertEqual(
+            audit.classify_repo([public_path, private_path], policy),
+            ("confidential_private", "name:PrivateRepo"),
+        )
+        self.assertEqual(
+            audit.classify_repo([public_path, unknown_path], policy),
+            ("unknown", None),
+        )
+        self.assertEqual(
+            audit.classify_repo(["name:PublicRepo", "/work/PublicRepo/child"], policy),
+            ("public", "name:PublicRepo"),
+        )
+
+    def test_malformed_plan_models_scalar_fails_closed(self):
+        repos = write_fixture(self.root / "bad-plan-repos.local.yaml", "repos: {}\n")
+        models = write_fixture(
+            self.root / "bad-plan-models.yaml",
+            "\n".join([
+                "plans:",
+                "  Good:",
+                "    agent: cheap",
+                "    allowed_repos: public_only",
+                "    models:",
+                "      - id: cheap-1",
+                "  Bad:",
+                "    agent: bad",
+                "    models: 5",
+                "",
+            ]),
+        )
+        policy = audit.load_policy(
+            repos, models, visibility_cache_path=self.root / "bad-plan-cache.json")
+        self.assertEqual(policy["public_models"], set())
+        self.assertEqual(policy["public_agents"], set())
+        self.assertEqual(policy["all_repo_models"], set())
+        self.assertEqual(policy["policy_status"]["models_policy"], "parse_error")
+        errors = audit._policy_load_error_flags(policy)
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["kind"], "policy_load_error")
+        self.assertEqual(errors[0]["severity"], "P1")
+        self.assertEqual(errors[0]["policy"], "models_policy")
+
 
 class BotAuditTests(unittest.TestCase):
     def setUp(self):
@@ -1106,6 +1166,11 @@ class BotAuditTests(unittest.TestCase):
         self.assertIn("omp-sync-before", missing)
         self.assertEqual(missing["omp-sync-before"]["severity"], "P2")
         self.assertIn("omp-done-after-sync", missing)
+        self.assertEqual(missing["omp-done-after-sync"]["count"], 1)
+        self.assertIn("--id 4", missing["omp-done-after-sync"]["snippet"])
+        self.assertNotIn("--id 3", missing["omp-done-after-sync"]["snippet"])
+        self.assertTrue(all("--id 3" not in sample
+                            for sample in missing["omp-done-after-sync"]["samples"]))
 
     def test_bot_missing_delivery_sync_is_heuristic(self):
         self.omp_file("omp-nosync.jsonl", [
@@ -1163,6 +1228,56 @@ class BotAuditTests(unittest.TestCase):
         self.assertTrue(any(str(product_dir) in item["detail"] for item in mutate_hands))
         self.assertTrue(any(str(product_src) in item["detail"] for item in mutate_hands))
         self.assertEqual([item for item in hands if item["session_id"] == "omp-eval-safe"], [])
+
+    def test_bot_privacy_per_target_and_parent_normalization(self):
+        self.omp_file("omp-multi-public-private.jsonl", [
+            ("2026-01-01T00:00:01Z", "cheap-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": f"cat {self.public_file} {self.private_file}"}}]),
+        ])
+        self.omp_file("omp-multi-dotdot.jsonl", [
+            ("2026-01-01T00:00:01Z", "cheap-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": f"cat {self.root}/codes/PublicRepo/../PrivateNotes/secret.txt"}}]),
+        ])
+        self.omp_file("omp-multi-two-private.jsonl", [
+            ("2026-01-01T00:00:01Z", "cheap-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": (f"cat {self.root}/codes/PrivateNotes/a.txt "
+                                           f"{self.root}/codes/LifeOS/b.txt")}}]),
+        ])
+        findings, _ = self.scan()
+        privacy = [item for item in findings if item["kind"] == "bot_privacy_violation"]
+        self.assertEqual(len(privacy), 4)
+        by_session = defaultdict(list)
+        for item in privacy:
+            by_session[item["session_id"]].append(item)
+        self.assertEqual(len(by_session["omp-multi-public-private"]), 1)
+        self.assertIn("PrivateNotes", by_session["omp-multi-public-private"][0]["detail"])
+        self.assertEqual(len(by_session["omp-multi-dotdot"]), 1)
+        self.assertIn("PrivateNotes", by_session["omp-multi-dotdot"][0]["detail"])
+        two_private = by_session["omp-multi-two-private"]
+        self.assertEqual(len(two_private), 2)
+        self.assertTrue(any("PrivateNotes" in item["detail"] for item in two_private))
+        self.assertTrue(any("LifeOS" in item["detail"] for item in two_private))
+
+    def test_bot_redirect_write_target_after_ampersand(self):
+        self.assertEqual(audit._split_segment_redirections("echo x >&1")[1], [])
+        self.assertEqual(
+            audit._split_segment_redirections(f"echo x >& {self.product_file}")[1],
+            [str(self.product_file)],
+        )
+        self.omp_file("omp-amp-redirect.jsonl", [
+            ("2026-01-01T00:00:01Z", "all-1", [
+                {"type": "toolCall", "name": "bash",
+                 "arguments": {"command": f"echo x >& {self.product_file}"}}]),
+        ])
+        findings, _ = self.scan()
+        hands = [item for item in findings if item["kind"] == "bot_hands_on_bypass"]
+        redirect_hands = [item for item in hands if item["session_id"] == "omp-amp-redirect"]
+        self.assertEqual(len(redirect_hands), 1)
+        self.assertEqual(redirect_hands[0]["severity"], "P1")
+        self.assertIn(str(self.product_file), redirect_hands[0]["detail"])
 
     def test_bot_privacy_omp_provider_model_file_path_and_eval(self):
         eval_path = self.root / "work" / "LifeOS"
@@ -1237,7 +1352,7 @@ class BotAuditTests(unittest.TestCase):
                            if "name:LifeOS" in detail)
         self.assertEqual(private_flag["count"], 1)
         self.assertIn("opencode-go/cheap-1", private_flag["detail"])
-        self.assertEqual(lifeos_flag["count"], 1)
+        self.assertEqual(lifeos_flag["count"], 2)
         hands = [item for item in findings
                  if item["kind"] == "bot_hands_on_bypass"
                  and item["session_id"] == "omp-gaps"]
@@ -1449,6 +1564,15 @@ class BotAuditTests(unittest.TestCase):
                        "basic-secret-7", "basic-secret-8"):
             self.assertNotIn(secret, out_variants)
         self.assertGreaterEqual(out_variants.count("<REDACTED>"), 8)
+
+    def test_sanitize_snippet_redacts_token_url_and_root_home(self):
+        out = audit.sanitize_snippet(
+            "see https://mysecret@example.com/x and /root/codes/Repo/file.py",
+            max_len=1000)
+        self.assertNotIn("mysecret", out)
+        self.assertIn("https://<REDACTED>@example.com/x", out)
+        self.assertNotIn("/root/", out)
+        self.assertIn("~/codes/Repo/file.py", out)
 
     def test_sanitize_snippet_redacts_extended_credential_forms(self):
         cases = (

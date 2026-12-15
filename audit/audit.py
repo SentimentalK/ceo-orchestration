@@ -616,26 +616,31 @@ def _read_policy_yaml(path, label, statuses):
 def _extract_plans(cfg, public_models, public_agents, all_repo_models):
     plans = cfg.get("plans") if isinstance(cfg, dict) else None
     iterable = plans.values() if isinstance(plans, dict) else plans if isinstance(plans, list) else ()
+    found_public_models, found_public_agents, found_all_models = set(), set(), set()
     for plan in iterable:
         if not isinstance(plan, dict):
             continue
+        models = plan.get("models")
+        if models is not None and not isinstance(models, list):
+            return False
         allowed = str(plan.get("allowed_repos") or "").strip().lower()
         is_all = allowed == "all"
         if not is_all:
             agent = plan.get("agent")
             if isinstance(agent, str) and agent.strip():
-                public_agents.add(agent.strip())
-        models = plan.get("models")
-        if isinstance(models, dict):
-            models = models.values()
+                found_public_agents.add(agent.strip())
         for model in models or ():
             model_id = model.get("id") if isinstance(model, dict) else model
             if not isinstance(model_id, str) or not model_id:
                 continue
             if is_all:
-                all_repo_models.add(model_id)
+                found_all_models.add(model_id)
             else:
-                public_models.add(model_id)
+                found_public_models.add(model_id)
+    public_models.update(found_public_models)
+    public_agents.update(found_public_agents)
+    all_repo_models.update(found_all_models)
+    return True
 
 
 def _merge_repo_entries(dst, entries):
@@ -710,10 +715,18 @@ def load_policy(repos_policy_path=None, models_policy_path=None, legacy_models_c
     repos = {}
     _merge_repo_entries(repos, repos_data.get("repos"))
     if statuses.get("models_policy") == "ok":
-        _extract_plans(models_data, public_models, public_agents, all_repo_models)
+        if not _extract_plans(models_data, public_models, public_agents, all_repo_models):
+            statuses["models_policy"] = "parse_error"
+            public_models.clear()
+            public_agents.clear()
+            all_repo_models.clear()
     elif (statuses.get("models_policy") == "missing" and not explicit_models
           and isinstance(legacy_models_cfg, dict)):
-        _extract_plans(legacy_models_cfg, public_models, public_agents, all_repo_models)
+        if not _extract_plans(legacy_models_cfg, public_models, public_agents, all_repo_models):
+            statuses["models_policy"] = "parse_error"
+            public_models.clear()
+            public_agents.clear()
+            all_repo_models.clear()
     return {
         "public_models": public_models,
         "public_agents": public_agents,
@@ -729,7 +742,10 @@ def _policy_from_legacy(cfg):
     public_models, public_agents, all_repo_models = set(), set(), set()
     repos = {}
     if isinstance(cfg, dict):
-        _extract_plans(cfg, public_models, public_agents, all_repo_models)
+        if not _extract_plans(cfg, public_models, public_agents, all_repo_models):
+            public_models.clear()
+            public_agents.clear()
+            all_repo_models.clear()
         _merge_repo_entries(repos, cfg.get("repos"))
     return {
         "public_models": public_models,
@@ -858,6 +874,32 @@ def _repo_slug_or_none(token):
     return token.lower()
 
 
+def _normalize_path_token(token):
+    token = str(token).strip()
+    if not token:
+        return token
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", token):
+        return token
+    if token.startswith("~/"):
+        tail = os.path.normpath(token[2:])
+        if tail == ".":
+            return "~"
+        return "~/" + tail
+    if token.startswith("~"):
+        expanded = _expanduser(token)
+        expanded_text = str(expanded)
+        if expanded_text != token and not expanded_text.startswith("~"):
+            return os.path.normpath(expanded_text)
+        prefix, sep, tail = token.partition("/")
+        if not sep:
+            return token
+        normalized_tail = os.path.normpath(tail)
+        return prefix + "/" + normalized_tail if normalized_tail != "." else prefix
+    if token.startswith(("/", ".", "..")) or "/" in token or "\\" in token:
+        return os.path.normpath(token)
+    return token
+
+
 def _collect_repo_candidates(targets):
     raw_targets = [targets] if isinstance(targets, str) else list(targets or ())
     raw_values, paths, names, slugs = set(), [], [], set()
@@ -885,11 +927,13 @@ def _collect_repo_candidates(targets):
                     for part in tokens:
                         process(part)
                     return
-        raw_values.add(token)
         if token.startswith("name:"):
+            raw_values.add(token)
             repo = token[len("name:"):].strip()
             add_name(repo)
             return
+        token = _normalize_path_token(token)
+        raw_values.add(token)
         slug = _github_slug_from_text(token)
         if slug:
             lower = slug.lower()
@@ -1016,8 +1060,8 @@ def _gh_repo_classification(slug):
     return None
 
 
-def classify_repo(targets, policy, codes_dir=None, allow_gh=False, gh_memo=None,
-                  explicit_repos=None):
+def _classify_alias_set(targets, policy, codes_dir=None, allow_gh=False, gh_memo=None,
+                        explicit_repos=None):
     policy = policy if isinstance(policy, dict) else {}
     raw_values, paths, names, slugs, token_slugs, url_slugs = _collect_repo_candidates(targets)
     trusted_gh_slugs = set(url_slugs)
@@ -1079,6 +1123,71 @@ def classify_repo(targets, policy, codes_dir=None, allow_gh=False, gh_memo=None,
     return "unknown", None
 
 
+def _repo_target_signature(target):
+    raw = str(target).strip()
+    slug = _repo_slug_or_none(raw)
+    if slug:
+        return {slug, slug.rsplit("/", 1)[1]}
+    _, _, names, slugs, token_slugs, url_slugs = _collect_repo_candidates([raw])
+    signature = set()
+    for name in names:
+        lowered = str(name).strip().lower()
+        if lowered and lowered not in ("codes", "workspaces", "orca"):
+            signature.add(lowered)
+    for item in slugs | token_slugs | url_slugs:
+        lowered = str(item).strip().lower()
+        if lowered:
+            signature.add(lowered)
+            signature.add(lowered.rsplit("/", 1)[1])
+    return signature
+
+
+def classify_repo(targets, policy, codes_dir=None, allow_gh=False, gh_memo=None,
+                  explicit_repos=None):
+    raw_targets = [targets] if isinstance(targets, str) else [
+        target for target in (targets or ()) if isinstance(target, str)]
+    if not raw_targets:
+        return _classify_alias_set([], policy, codes_dir=codes_dir, allow_gh=allow_gh,
+                                   gh_memo=gh_memo, explicit_repos=explicit_repos)
+    if len(raw_targets) == 1:
+        return _classify_alias_set(raw_targets, policy, codes_dir=codes_dir,
+                                   allow_gh=allow_gh, gh_memo=gh_memo,
+                                   explicit_repos=explicit_repos)
+    parent = list(range(len(raw_targets)))
+
+    def find(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(left, right):
+        left_root, right_root = find(left), find(right)
+        if left_root != right_root:
+            parent[right_root] = left_root
+
+    slugs = [_repo_slug_or_none(target) for target in raw_targets]
+    signatures = [_repo_target_signature(target) for target in raw_targets]
+    for left in range(len(raw_targets)):
+        for right in range(left + 1, len(raw_targets)):
+            if slugs[left] and slugs[right]:
+                if slugs[left].lower() == slugs[right].lower():
+                    union(left, right)
+                continue
+            if signatures[left] & signatures[right]:
+                union(left, right)
+    groups = defaultdict(list)
+    for index, target in enumerate(raw_targets):
+        groups[find(index)].append(target)
+    rank = {"confidential_private": 3, "unknown": 2, "exempt_private": 1, "public": 0}
+    results = [
+        _classify_alias_set(group, policy, codes_dir=codes_dir, allow_gh=allow_gh,
+                            gh_memo=gh_memo, explicit_repos=explicit_repos)
+        for group in groups.values()
+    ]
+    return max(results, key=lambda result: rank.get(result[0], -1))
+
+
 def privacy_targets(d):
     targets = set()
     repo = (d.get("start_options") or {}).get("repo")
@@ -1113,8 +1222,9 @@ def flag_privacy_violation(dispatches, cfg, policy=None, codes_dir=None, allow_g
         targets = privacy_targets(d)
         repo_opt = (d.get("start_options") or {}).get("repo")
         explicit_repos = {repo_opt} if isinstance(repo_opt, str) and repo_opt else set()
-        result, key = classify_repo(targets, policy, codes_dir=codes_dir, allow_gh=allow_gh,
-                                    gh_memo=memo, explicit_repos=explicit_repos)
+        result, key = _classify_alias_set(targets, policy, codes_dir=codes_dir,
+                                          allow_gh=allow_gh, gh_memo=memo,
+                                          explicit_repos=explicit_repos)
         if result == "unknown":
             unverified += 1
             continue
@@ -1160,8 +1270,9 @@ def flags(dispatches, unreleased, messages=(), privacy_flags=(), bot_flags=(),
     return out
 
 
-URL_CRED_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s:@]+):([^@\s/]+)@")
-HOME_PATH_RE = re.compile(r"(?:/home/|/Users/)[^/\s\"'`]+")
+URL_CRED_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@]+)@")
+HOME_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:/home/[^/\s\"'`]+|/Users/[^/\s\"'`]+|/root(?![A-Za-z0-9_.-]))")
 GH_TOKEN_RE = re.compile(r"\bgh[pousr]_[A-Za-z0-9]+\b")
 SK_TOKEN_RE = re.compile(r"\bsk-[A-Za-z0-9_-]+")
 JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
@@ -1770,10 +1881,13 @@ def _split_segment_redirections(segment):
             if cursor < len(segment) and segment[cursor] in ">|":
                 cursor += 1
             if cursor < len(segment) and segment[cursor] == "&":
-                index = cursor + 1
-                while index < len(segment) and not segment[index].isspace():
-                    index += 1
-                continue
+                fd_pos = cursor + 1
+                if fd_pos < len(segment) and (segment[fd_pos].isdigit() or segment[fd_pos] == "-"):
+                    index = fd_pos + 1
+                    while index < len(segment) and not segment[index].isspace():
+                        index += 1
+                    continue
+                cursor = fd_pos
             while cursor < len(segment) and segment[cursor].isspace():
                 cursor += 1
             word, word_quote = [], None
@@ -1997,7 +2111,6 @@ def _scan_bot_sessions(session_dirs=None, since=0.0, until=float("inf"), policy=
         }
         session_records.append(session_record)
         last_sync_ts = None
-        last_done_ts = None
         done_events = []
 
         def add(kind, severity, key, event, sample, extra=None, heuristic=False):
@@ -2033,18 +2146,20 @@ def _scan_bot_sessions(session_dirs=None, since=0.0, until=float("inf"), policy=
                 else:
                     targets = event.get("paths") or []
                 if targets:
-                    result, repo_key = classify_repo(
-                        targets, policy, codes_dir=codes_dir, allow_gh=allow_gh, gh_memo=memo,
-                        explicit_repos=())
-                    if result == "confidential_private":
-                        sample = (event.get("command") if event["kind"] == "bash"
-                                  else " ".join(event.get("paths") or []))
-                        add("bot_privacy_violation", "P0",
-                            _group_key_for_privacy(session_id, repo_key), event,
-                            sample or repo_key, extra={"repo": repo_key})
-                    elif result == "unknown" and any(
-                            _is_repo_like_target(target) for target in targets):
-                        session_record["unverified_targets"] += 1
+                    sample = (event.get("command") if event["kind"] == "bash"
+                              else " ".join(event.get("paths") or []))
+                    for target in dict.fromkeys(targets):
+                        if not isinstance(target, str) or not target.strip():
+                            continue
+                        result, repo_key = classify_repo(
+                            [target], policy, codes_dir=codes_dir, allow_gh=allow_gh,
+                            gh_memo=memo, explicit_repos=())
+                        if result == "confidential_private":
+                            add("bot_privacy_violation", "P0",
+                                _group_key_for_privacy(session_id, repo_key), event,
+                                sample or repo_key, extra={"repo": repo_key})
+                        elif result == "unknown" and _is_repo_like_target(target):
+                            session_record["unverified_targets"] += 1
 
             edit_targets = []
             if event["kind"] == "write":
@@ -2067,8 +2182,6 @@ def _scan_bot_sessions(session_dirs=None, since=0.0, until=float("inf"), policy=
                         command, extra={"sub": "infra"})
                 if BOT_ITEM_DONE_RE.search(command):
                     done_events.append(event)
-                    if last_done_ts is None or event["ts"] > last_done_ts:
-                        last_done_ts = event["ts"]
                 lowered = command.lower()
                 if "sync-board" in lowered or "sync_board" in lowered:
                     if last_sync_ts is None or event["ts"] > last_sync_ts:
@@ -2079,8 +2192,10 @@ def _scan_bot_sessions(session_dirs=None, since=0.0, until=float("inf"), policy=
                     if last_sync_ts is None or event["ts"] > last_sync_ts:
                         last_sync_ts = event["ts"]
 
-        if done_events and not (last_sync_ts is not None and last_sync_ts >= last_done_ts):
-            for event in done_events:
+        if done_events:
+            unsynced = [event for event in done_events
+                        if last_sync_ts is None or event["ts"] > last_sync_ts]
+            for event in unsynced:
                 add("bot_missing_delivery_sync", "P2",
                     ("bot_missing_delivery_sync", session_id, "delivery_sync"), event,
                     event.get("command") or event.get("search_text") or "",
